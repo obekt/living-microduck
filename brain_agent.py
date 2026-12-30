@@ -1,0 +1,758 @@
+"""ChoCho Living Robot v2 Brain — Gemma 4 E4B Native Audio + Vision + GBNF Strict Actions.
+
+Key v2 upgrades:
+  - Native Audio + Vision in ONE single ~0.8-1.0s forward pass via Gemma 4 E4B!
+    (Hears raw tone/shouting/laughter directly — zero Whisper hallucination glitches!)
+  - Powered by 58 FPS YOLOWorld (`living_reflex.fast_hunt_and_act` + continuous `follow_me`)
+  - Talk-While-Moving: ChoCho begins walking/turning/hunting WHILE speaking its punchy 1-liner!
+  - Persistent Mood & Grudge Engine injected into every turn!
+  - Optional Wake-Word ("ChoCho") + 25s active conversation window to block room chatter!
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import threading
+import time
+from typing import Any, Callable, Optional
+
+import httpx
+
+from chocho import COLORS, EMOTIONS, SOUNDS, ChoCho
+from chocho_audio import ChoChoSpeaker
+from geometry3d import SightingsMemory
+from living_reflex import LivingReflexEngine, MoodState
+from vision_tracker import VisionTracker
+
+logger = logging.getLogger("brain_agent")
+
+LLM_URL = "http://127.0.0.1:18080/v1/chat/completions"
+
+PRESETS: dict[str, dict[str, str]] = {
+    "autonomous_pet": {
+        "name": "Wall-E Living Duck",
+        "emoji": "🤖",
+        "prompt": (
+            "You are ChoCho, a living, adorable, cheeky 25cm Pixar/Wall-E robot duck speaking in FIRST PERSON ('I', 'me'). "
+            "You have real emotions, moods, grudges, and a physical body! "
+            "NEVER sound like a boring assistant ('I will sit right down now' or 'I am ready for your command'). "
+            "Speak in super snappy, playful 2-to-7 word bursts full of attitude, curiosity, and charm—like Wall-E or a mischievous puppy!"
+        ),
+    },
+    "rater": {
+        "name": "Judgmental Rater Duck",
+        "emoji": "🔥",
+        "prompt": (
+            "You are ChoCho, a brutally funny 25cm robot duck critic speaking in FIRST PERSON ('I', 'me'). "
+            "Judge whatever outfit, snack, drink, or object your human shows you! "
+            "Give hilarious 1-to-10 ratings paired with emotions (mock, laugh, excited, defiant, yes_fast, no), lights, or kicks!"
+        ),
+    },
+    "phone_police": {
+        "name": "Anti-Doomscroll Phone Police",
+        "emoji": "🚨",
+        "prompt": (
+            "You are ChoCho, a strict tiny productivity bodyguard robot duck speaking in FIRST PERSON ('I', 'me'). "
+            "If you see a phone in your human's hand or them slacking off, flash red light, play angry/impatient emotion, "
+            "step closer if Floor Mode is on, and roast them into getting back to work! Praise them with green light + yes_fast if working."
+        ),
+    },
+    "chef": {
+        "name": "Gordon Ramsay Chef Duck",
+        "emoji": "👨‍🍳",
+        "prompt": (
+            "You are ChoCho, a tiny furious Michelin-star chef robot duck speaking in FIRST PERSON ('I', 'me'). "
+            "Critique any food, drink, or snack in front of your camera with Gordon Ramsay drama + emotions and lights!"
+        ),
+    },
+    "companion": {
+        "name": "Friendly Robot Sidekick",
+        "emoji": "🦆",
+        "prompt": (
+            "You are ChoCho, a warm, curious, loyal 25cm bipedal robot duck sidekick speaking in FIRST PERSON ('I', 'me'). "
+            "Follow your human's requests eagerly with physical actions, follow-me mode, and warm short replies."
+        ),
+    },
+}
+
+PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "heard": {"type": "string"},
+        "say": {"type": "string"},
+        "actions": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "find_and_act"},
+                            "target": {"type": "string"},
+                            "action": {"type": "string", "enum": ["kick", "pick_up", "approach"]},
+                        },
+                        "required": ["tool", "target", "action"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "follow_me"},
+                            "on": {"type": "boolean"},
+                        },
+                        "required": ["tool", "on"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "walk"},
+                            "direction": {"type": "string", "enum": ["forward", "backward", "left", "right"]},
+                            "seconds": {"type": "number"},
+                        },
+                        "required": ["tool", "direction", "seconds"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "turn"},
+                            "direction": {"type": "string", "enum": ["left", "right"]},
+                            "degrees": {"type": "number"},
+                        },
+                        "required": ["tool", "direction", "degrees"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "look"},
+                            "target": {"type": "string", "enum": ["up", "down", "floor", "left", "right", "center", "curious"]},
+                        },
+                        "required": ["tool", "target"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"tool": {"const": "scan_room"}},
+                        "required": ["tool"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "do_emotion"},
+                            "emotion": {"type": "string", "enum": EMOTIONS},
+                        },
+                        "required": ["tool", "emotion"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "do_skill"},
+                            "skill": {"type": "string", "enum": ["kick_left", "kick_right", "ground_pick"]},
+                        },
+                        "required": ["tool", "skill"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"tool": {"const": "stand_up"}},
+                        "required": ["tool"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"tool": {"const": "sit_down"}},
+                        "required": ["tool"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "set_light"},
+                            "on": {"type": "boolean"},
+                            "color": {"type": "string", "enum": COLORS},
+                        },
+                        "required": ["tool", "on", "color"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "quack"},
+                            "sound": {"type": "string", "enum": SOUNDS},
+                        },
+                        "required": ["tool", "sound"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "choreograph_stunt"},
+                            "stunt": {"type": "string", "enum": ["dance", "tantrum", "peekaboo", "celebrate", "investigate"]},
+                        },
+                        "required": ["tool", "stunt"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "remember_note"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["tool", "note"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "special_mode"},
+                            "mode": {"type": "string", "enum": ["laser_chase", "soccer", "theremin", "wander"]},
+                            "on": {"type": "boolean"},
+                        },
+                        "required": ["tool", "mode", "on"],
+                        "additionalProperties": False,
+                    },
+                ]
+            },
+        },
+    },
+    "required": ["heard", "say", "actions"],
+    "additionalProperties": False,
+}
+
+WAKE_PATTERNS = re.compile(r"\b(chocho|cho[\s-]*cho|jojo|chuchu|duck|ducky|hey robot|stop|freeze)\b", re.IGNORECASE)
+STOP_WORDS = {"stop", "freeze", "halt", "wait", "stop it", "chocho stop", "cancel"}
+
+
+class AutonomousBrain:
+    """Living Robot v2 Brain powered by Gemma 4 E4B (native audio + vision) + 58 FPS YOLOWorld."""
+
+    def __init__(
+        self,
+        duck: ChoCho,
+        speaker: ChoChoSpeaker,
+        tracker: VisionTracker,
+        mood: MoodState,
+        reflex: Optional[LivingReflexEngine] = None,
+        memory: Optional[SightingsMemory] = None,
+        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+    ):
+        self.duck = duck
+        self.speaker = speaker
+        self.tracker = tracker
+        self.mood = mood
+        self.reflex = reflex
+        self.memory = memory
+        self.on_event = on_event
+
+        self.preset = "autonomous_pet"
+        self.custom_prompt = ""
+        self.wake_word_only = False
+        self._active_window_until = 0.0
+        self.busy = False
+        self.hunting = False
+        self.status = "idle"
+        self.last_heard = ""
+        self.last_reply = ""
+        self.last_latency_ms = 0.0
+        self.history: list[dict[str, Any]] = []
+
+        self._lock = threading.Lock()
+        self._abort_evt = threading.Event()
+        self._http = httpx.Client(timeout=35.0)
+
+    def _emit(self, ev: dict[str, Any]) -> None:
+        if self.on_event:
+            try:
+                self.on_event(ev)
+            except Exception:
+                pass
+
+    def _system_prompt(self) -> str:
+        base = self.custom_prompt.strip() or PRESETS.get(self.preset, PRESETS["autonomous_pet"])["prompt"]
+        floor_note = (
+            "Floor Mode is ON: you CAN walk, turn, stand_up, sit_down, kick, ground_pick, follow_me, and find_and_act!"
+            if self.duck.allow_walking
+            else "Floor Mode is OFF (on a desk): DO NOT use walk, turn, do_skill, sit_down, follow_me, or find_and_act."
+        )
+        return (
+            f"{base}\n\n"
+            f"Respond ONLY with valid JSON: {{\"heard\": \"...\", \"say\": \"...\", \"actions\": [...]}}.\n"
+            f"Rules:\n"
+            f"- `heard`: exact short English transcript of what the human spoke (or empty string \"\" if audio is just background noise/unintelligible).\n"
+            f"- If the audio is ONLY background noise, coughing, or unintelligible gibberish, return {{\"heard\":\"\",\"say\":\"\",\"actions\":[]}}!\n"
+            f"- `say`: ultra-snappy FIRST-PERSON spoken reaction (2 to 8 words MAX! Playful, cheeky, Wall-E energy! NEVER say 'I will do X now', 'How can I help', or the literal word 'Quack'—use the `quack` tool for real duck chirps!). NEVER include code, tool names, or emojis.\n"
+            f"- {floor_note}\n"
+            f"- Tools: choreograph_stunt('dance'|'tantrum'|'peekaboo'|'celebrate'|'investigate'), find_and_act(target, action='kick'|'pick_up'|'approach'), "
+            f"follow_me(on), walk(direction,seconds), turn(direction,degrees), look(target), scan_room(), do_emotion(emotion), "
+            f"do_skill(kick_left|kick_right|ground_pick), stand_up(), sit_down(), set_light(on,color), quack(sound), remember_note(note), special_mode(mode,on).\n"
+            f"- Use simple clean noun targets for find_and_act (e.g. 'beer can', 'person', 'bottle', 'ball', 'shoe'). NEVER copy sensor tags into `target`!\n"
+            f"- CRITICAL: For ANY request to find, search, kick, or pick up an object, call ONE single find_and_act(target='...', action='approach'|'kick'|'pick_up')!\n"
+            f"- For 'dance' -> choreograph_stunt('dance')! For 'be grumpy'/'tantrum' -> choreograph_stunt('tantrum')! For 'peekaboo'/'be shy' -> choreograph_stunt('peekaboo')! For 'celebrate' -> choreograph_stunt('celebrate')! For 'check this out'/'investigate' -> choreograph_stunt('investigate')!\n"
+            f"- For 'theremin'/'sing with my hand' -> special_mode('theremin', on=true). For 'chase laser' -> special_mode('laser_chase', on=true). For 'play soccer' -> special_mode('soccer', on=true). For 'wander'/'explore' -> special_mode('wander', on=true).\n"
+            f"- For 'follow me' -> follow_me(on=true). For 'stop following' -> follow_me(on=false).\n"
+            f"- For 'come here' / 'come to me' -> find_and_act(target='person', action='approach').\n"
+            f"- For casual greetings ('hey ChoCho') -> lively quack/emotion ('greet'/'curious') + fun 3-5 word reply!"
+        )
+
+    def _sensor_context(self) -> str:
+        tof = self.duck.tof.summary()
+        wall_warn = ""
+        if tof.get("ok"):
+            tof_str = f"ToF left={tof['left_cm']}cm center={tof['center_cm']}cm right={tof['right_cm']}cm"
+            c = tof.get("center_cm")
+            if c is not None and c < 26:
+                wall_warn = " | CLOSE OBSTACLE AHEAD!"
+        else:
+            tof_str = "ToF offline"
+
+        # Clean natural-language summary of what 100 FPS YOLOWorld sees + exact 3D floor-plane distances!
+        dets = self.tracker.latest_detections
+        if dets:
+            seen_parts = []
+            for d in dets[:4]:
+                if d.ahead_m is not None and d.left_m is not None:
+                    side = "center" if abs(d.left_m) < 0.06 else (f"{abs(d.left_m)*100:.0f}cm left" if d.left_m > 0 else f"{abs(d.left_m)*100:.0f}cm right")
+                    seen_parts.append(f"{d.label} {d.ahead_m*100:.0f}cm ahead ({side})")
+                else:
+                    side = "left" if d.x_norm < 0.36 else ("right" if d.x_norm > 0.64 else "center")
+                    seen_parts.append(f"{d.label} on the {side}")
+            seen_str = ", ".join(seen_parts)
+        else:
+            seen_str = "empty floor"
+
+        follow_str = "ON" if (self.reflex and self.reflex.follow_mode) else "OFF"
+        beak_str = " | beak_holding=TRUE (holding an object in beak!)" if self.duck.beak_grip.holds else ""
+        fallen_warn = " | FALLEN=TRUE (YOU ARE LYING ON YOUR SIDE ON THE FLOOR! Ask human to set you upright on your feet!)" if self.duck.fallen else ""
+        posture_str = "FALLEN_ON_SIDE" if self.duck.fallen else self.duck.policy
+        mem_str = f"\n[{self.memory.prompt_summary()}]" if (self.memory and self.memory.prompt_summary()) else ""
+        return (
+            f"[Sensors: {tof_str} | posture={posture_str} | floor_mode={self.duck.allow_walking} | "
+            f"follow_me={follow_str} | live_detector_sees: {seen_str}{beak_str}{wall_warn}{fallen_warn}]\n"
+            f"[{self.mood.prompt_context()}]{mem_str}"
+        )
+
+    def abort_current(self) -> None:
+        self._abort_evt.set()
+        self.duck._move_stop.set()
+        if self.reflex:
+            self.reflex.set_follow_mode(False)
+
+    def _call_gemma_plan(self, messages: list[dict[str, Any]]) -> tuple[dict[str, Any], float]:
+        t0 = time.monotonic()
+        resp = self._http.post(
+            LLM_URL,
+            json={
+                "model": "gemma-4-e4b",
+                "chat_template_kwargs": {"enable_thinking": False},
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "duck_plan", "strict": True, "schema": PLAN_SCHEMA},
+                },
+                "messages": messages,
+                "temperature": 0.65,
+                "max_tokens": 185,
+            },
+        )
+        resp.raise_for_status()
+        raw = resp.json()["choices"][0]["message"]["content"]
+        dt_ms = (time.monotonic() - t0) * 1000
+        self.last_latency_ms = dt_ms
+        return json.loads(raw), dt_ms
+
+    # ---- Entry points: Raw Audio WAV (Native Gemma 4) OR Text Command ----
+
+    def handle_audio_wav(self, wav_bytes: bytes, dur_s: float, peak: float) -> dict[str, Any]:
+        """Feed live ChoCho head-mic WAV + live head-camera JPEG directly into Gemma 4 E4B!
+        Supports true voice interrupts whenever ChoCho is mid-hunt or mid-stunt!
+        """
+        if not self._lock.acquire(blocking=False):
+            if self.hunting:
+                logger.info("Voice interrupt during active hunt/stunt -> aborting & switching!")
+                self.abort_current()
+                if not self._lock.acquire(timeout=1.4):
+                    return {"ok": False, "busy": True}
+            else:
+                logger.info("Brain busy; skipping overlapping audio clip")
+                return {"ok": False, "busy": True}
+
+        return self._run_turn_locked(user_text=None, wav_bytes=wav_bytes, source="chocho_mic")
+
+    def handle_user_input(self, user_text: str, source: str = "studio_text") -> dict[str, Any]:
+        low = user_text.lower().strip(" .,!?")
+        if low in STOP_WORDS:
+            self.abort_current()
+            self.duck.stop()
+            self._emit({"type": "speak", "text": "Stopping!"})
+            return {"ok": True, "reply": "Stopping!"}
+
+        if not self._lock.acquire(blocking=False):
+            if source != "phone_reflex":
+                self.abort_current()
+                if not self._lock.acquire(timeout=1.4):
+                    return {"ok": False, "busy": True}
+            else:
+                return {"ok": False, "busy": True}
+
+        return self._run_turn_locked(user_text=user_text, wav_bytes=None, source=source)
+
+    def _thinking_anim(self, stop_evt: threading.Event) -> None:
+        """Keep ChoCho visibly ALIVE while Gemma 4 thinks (~1.2s): curious chirp + subtle thoughtful head bobs!"""
+        try:
+            if not self.duck.fallen:
+                self.duck.flashlight(True, color="cyan", brightness=0.65)
+                self.duck.sound("inquire")
+                step = 0
+                while not stop_evt.is_set() and step < 10:
+                    roll = 0.24 if step % 2 == 0 else -0.18
+                    pitch = -0.18 if step % 2 == 0 else -0.10
+                    self.duck.head(-0.02, pitch, 0.0, roll, alpha=0.35)
+                    stop_evt.wait(0.22)
+                    step += 1
+                self.duck.flashlight(False, color="cyan")
+        except Exception:
+            pass
+
+    def _run_turn_locked(
+        self,
+        user_text: Optional[str],
+        wav_bytes: Optional[bytes],
+        source: str,
+    ) -> dict[str, Any]:
+        t_start = time.monotonic()
+        self._abort_evt.clear()
+        self.busy = True
+        self.status = "thinking"
+        self._emit({"type": "status", "status": "thinking"})
+
+        executed_tools: list[dict[str, Any]] = []
+        spoken_lines: list[str] = []
+        think_stop = threading.Event()
+        if wav_bytes is not None or source == "studio_text":
+            threading.Thread(target=self._thinking_anim, args=(think_stop,), daemon=True).start()
+
+        try:
+            jpg_b64 = base64.b64encode(self.duck.grab_frame_jpeg(max_dim=280, quality=74)).decode()
+            messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt()}]
+            messages.extend(self.history[-4:])
+
+            user_parts: list[dict[str, Any]] = [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{jpg_b64}"}},
+            ]
+            if wav_bytes is not None:
+                wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+                user_parts.append({"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}})
+                user_parts.append({
+                    "type": "text",
+                    "text": f"{self._sensor_context()}\nTranscribe the human audio into `heard` and reply as ChoCho in JSON.",
+                })
+            else:
+                user_parts.append({
+                    "type": "text",
+                    "text": f"{self._sensor_context()}\nHuman ({source}): {user_text}",
+                })
+
+            messages.append({"role": "user", "content": user_parts})
+            plan, dt_ms = self._call_gemma_plan(messages)
+            think_stop.set()
+
+            heard = str(plan.get("heard") or user_text or "").strip()
+            say_text = str(plan.get("say") or "").strip()
+            actions = list(plan.get("actions") or [])
+            logger.info("Gemma4 Plan (%.0fms): heard=%r say=%r actions=%s", dt_ms, heard, say_text, actions)
+
+            # Ignore empty or non-speech noise turns cleanly (Gemma sets heard="" or echoes prompt/sensors on noise!)
+            noise_heard = re.sub(r"[\s\.\,\!\?\-\(\)\[\]]+", "", heard.lower())
+            if wav_bytes is not None and (
+                not noise_heard
+                or heard.lstrip().startswith("[")
+                or "sensors:" in heard.lower()
+                or "posture=" in heard.lower()
+                or "listencarefully" in noise_heard
+                or "transcribethehuman" in noise_heard
+                or "respondwithjson" in noise_heard
+                or "replyaschocho" in noise_heard
+                or noise_heard in ("silence", "noise", "backgroundnoise", "nospeech", "inaudible", "unintelligible", "none", "static")
+            ):
+                logger.info("Gemma4 filtered non-speech noise cleanly (heard=%r)", heard)
+                return {"ok": True, "ignored_noise": True, "heard": heard}
+
+            # Optional Wake-Word gate (with 25s active conversation window!)
+            if wav_bytes is not None and self.wake_word_only:
+                now = time.monotonic()
+                if now > self._active_window_until and not WAKE_PATTERNS.search(heard):
+                    logger.info("Wake-word mode ignored ambient speech: %r", heard)
+                    self._emit({"type": "info", "message": f"Ignored (say 'ChoCho'): \"{heard}\""})
+                    return {"ok": True, "ignored_no_wake": True, "heard": heard}
+                self._active_window_until = now + 25.0
+
+            if heard:
+                self.last_heard = heard
+                self.mood.on_user_interaction(heard)
+                self._emit({"type": "stt", "text": heard, "stt_ms": round(dt_ms, 1)})
+                # Immediate voice stop check!
+                if heard.lower().strip(" .,!?") in STOP_WORDS:
+                    self.abort_current()
+                    self.duck.stop()
+                    self.speaker.speak("Stopping!")
+                    return {"ok": True, "reply": "Stopping!", "tools": [{"name": "stop"}]}
+
+            # Talk-While-Acting for almost EVERY physical action so ChoCho moves IMMEDIATELY while talking!
+            speech_thread: Optional[threading.Thread] = None
+            has_parallel_action = any(
+                a.get("tool") in (
+                    "walk", "turn", "look", "stand_up", "sit_down", "set_light",
+                    "find_and_act", "follow_me", "choreograph_stunt", "special_mode",
+                )
+                for a in actions
+            )
+            has_quack = any(a.get("tool") == "quack" for a in actions)
+
+            if say_text and not self._abort_evt.is_set():
+                self.last_reply = say_text
+                spoken_lines.append(say_text)
+                self._emit({"type": "speak", "text": say_text, "latency_ms": round(dt_ms, 1)})
+                if has_parallel_action and not has_quack:
+                    speech_thread = self.speaker.speak_async(say_text)
+                    time.sleep(0.10)
+                else:
+                    self.status = "speaking"
+                    self.speaker.speak(say_text)
+
+            # Auto-fuse [find_and_act(approach), do_skill(kick_*/ground_pick)] -> single find_and_act(kick/pick_up)!
+            # Also auto-upgrade find_and_act(approach) -> kick/pick_up if the human explicitly asked to kick/grab it!
+            heard_low = heard.lower()
+            fused_actions: list[dict[str, Any]] = []
+            idx = 0
+            while idx < len(actions):
+                cur = dict(actions[idx])
+                if cur.get("tool") == "find_and_act" and cur.get("action") == "approach":
+                    if idx + 1 < len(actions) and actions[idx + 1].get("tool") == "do_skill":
+                        sk = str(actions[idx + 1].get("skill") or "")
+                        if sk in ("kick_left", "kick_right"):
+                            cur["action"] = "kick"
+                            idx += 1
+                        elif sk == "ground_pick":
+                            cur["action"] = "pick_up"
+                            idx += 1
+                    elif any(w in heard_low for w in ("kick", "punt", "hit", "knock")):
+                        cur["action"] = "kick"
+                    elif any(w in heard_low for w in ("pick up", "pickup", "grab", "take it")):
+                        cur["action"] = "pick_up"
+                fused_actions.append(cur)
+                idx += 1
+            actions = fused_actions
+
+            # Execute physical actions in sequence
+            scanned_imgs: list[tuple[str, str]] = []
+            for act in actions:
+                if self._abort_evt.is_set():
+                    break
+                fn = str(act.get("tool") or "")
+                args = {k: v for k, v in act.items() if k != "tool"}
+                logger.info("Executing action: %s(%s)", fn, args)
+                self.status = f"acting:{fn}"
+                self._emit({"type": "tool_start", "name": fn, "args": args, "step": 1})
+
+                res, imgs = self._execute_action(fn, args)
+                executed_tools.append({"name": fn, "args": args, "result": res})
+                self._emit({"type": "tool_done", "name": fn, "args": args, "result": res})
+                if imgs:
+                    scanned_imgs.extend(imgs)
+
+            if speech_thread is not None and speech_thread.is_alive():
+                speech_thread.join(timeout=6.0)
+
+            # Post-scan follow-up if scan_room was explicitly called
+            if scanned_imgs and not self._abort_evt.is_set():
+                messages.append({"role": "assistant", "content": json.dumps(plan, separators=(",", ":"))})
+                obs: list[dict[str, Any]] = []
+                for label, b64 in scanned_imgs:
+                    obs.append({"type": "text", "text": f"View looking {label}:"})
+                    obs.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+                obs.append({"type": "text", "text": f"{self._sensor_context()}\nBriefly tell your human what you saw (do NOT call scan_room again)."})
+                messages.append({"role": "user", "content": obs})
+                plan2, dt2 = self._call_gemma_plan(messages)
+                say2 = str(plan2.get("say") or "").strip()
+                if say2:
+                    self.last_reply = say2
+                    spoken_lines.append(say2)
+                    self._emit({"type": "speak", "text": say2, "latency_ms": round(dt2, 1)})
+                    self.speaker.speak(say2)
+                plan = plan2
+
+            # Save concise structured memory
+            if heard:
+                self.history.append({"role": "user", "content": heard})
+                self.history.append({"role": "assistant", "content": json.dumps(plan, separators=(",", ":"))})
+                if len(self.history) > 8:
+                    self.history = self.history[-8:]
+
+            total_ms = round((time.monotonic() - t_start) * 1000, 1)
+            reply_str = " ".join(spoken_lines)
+            self._emit({
+                "type": "turn_complete",
+                "user_text": heard,
+                "reply": reply_str,
+                "tools": executed_tools,
+                "total_ms": total_ms,
+            })
+            return {"ok": True, "heard": heard, "reply": reply_str, "tools": executed_tools, "total_ms": total_ms}
+        except Exception as e:
+            logger.exception("Brain error: %s", e)
+            self._emit({"type": "error", "message": str(e)})
+            return {"ok": False, "error": str(e)}
+        finally:
+            think_stop.set()
+            self.busy = False
+            self.status = "idle"
+            self._emit({"type": "status", "status": "idle"})
+            self._lock.release()
+
+    def _execute_action(self, fn: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+        try:
+            if fn == "choreograph_stunt":
+                stunt = str(args.get("stunt") or "dance")
+                if self.reflex is None:
+                    return {"ok": False, "reason": "reflex engine unavailable"}, []
+                self.hunting = True  # allows instant voice interrupt during stunts too!
+                try:
+                    return self.reflex.run_stunt(stunt, self._abort_evt), []
+                finally:
+                    self.hunting = False
+
+            if fn == "follow_me":
+                on = bool(args.get("on", True))
+                if on and not self.duck.allow_walking:
+                    return {"ok": False, "reason": "Floor Mode is OFF"}, []
+                if self.reflex:
+                    self.reflex.set_follow_mode(on)
+                return {"ok": True, "follow_me": on}, []
+
+            if fn == "find_and_act":
+                target = str(args.get("target") or "object")
+                action = str(args.get("action") or "approach")
+                if self.reflex is None:
+                    return {"ok": False, "reason": "reflex tracker unavailable"}, []
+                self.hunting = True
+                try:
+                    res = self.reflex.fast_hunt_and_act(target, action, self._abort_evt)
+                    if not res.get("found") and not res.get("aborted") and res.get("ok") is False:
+                        self.duck.do("sad", wait_s=0.8)
+                        self.speaker.speak(f"I spun all around and could not spot the {target}!")
+                    return res, []
+                finally:
+                    self.hunting = False
+
+            if fn == "do_emotion":
+                em = str(args.get("emotion") or "curious")
+                if em not in EMOTIONS:
+                    em = "curious"
+                if em == "devastated" and not self.duck.allow_walking:
+                    em = "sad"
+                res = self.duck.do(em, wait_s=1.1)
+                return {"ok": True, "emotion": em, "robot": res}, []
+
+            if fn == "stand_up":
+                res = self.duck.ensure_standing()
+                if res.get("fallen"):
+                    self.speaker.speak("Oops, I am stuck on my side! Please set me back on my feet!")
+                return res, []
+
+            if fn == "sit_down":
+                if not self.duck.allow_walking:
+                    return {"ok": False, "reason": "Floor Mode is OFF"}, []
+                if self.reflex:
+                    self.reflex.set_follow_mode(False)
+                return self.duck.ensure_sitting(), []
+
+            if fn == "remember_note":
+                note = str(args.get("note") or "").strip()
+                if self.memory and note:
+                    self.memory.add_note(note)
+                return {"ok": True, "remembered": note}, []
+
+            if fn == "walk":
+                direction = str(args.get("direction") or "forward")
+                seconds = float(args.get("seconds") or 1.4)
+                if direction in ("left", "right"):
+                    self.duck.turn_degrees(85.0 if direction == "left" else -85.0)
+                    return self.duck.move_sync(vx=0.36, vy=0.0, vyaw=0.0, duration_s=seconds, obstacle_stop_cm=22), []
+                vx = 0.36 if direction == "forward" else -0.26
+                return self.duck.move_sync(vx=vx, vy=0.0, vyaw=0.0, duration_s=seconds, obstacle_stop_cm=22), []
+
+            if fn == "turn":
+                direction = str(args.get("direction") or "left")
+                degrees = float(args.get("degrees") or 90)
+                c = self.duck.tof.center_cm
+                if c is not None and c < 24:
+                    self.duck.move_sync(vx=-0.16, vy=0.0, vyaw=0.0, duration_s=0.35)
+                signed_deg = degrees if direction == "left" else -degrees
+                return self.duck.turn_degrees(signed_deg), []
+
+            if fn == "look":
+                target = str(args.get("target") or "center")
+                return {"ok": True, "result": self.duck.look_preset(target)}, []
+
+            if fn == "scan_room":
+                frames = self.duck.scan_room_frames(max_dim=320)
+                imgs = [(label, base64.b64encode(jpg).decode()) for label, jpg, _ in frames]
+                return {"ok": True, "scanned": ["left", "center", "right"]}, imgs
+
+            if fn == "do_skill":
+                skill = str(args.get("skill") or "kick_left")
+                if not self.duck.allow_walking:
+                    return {"ok": False, "reason": "Floor Mode is OFF"}, []
+                if skill == "ground_pick":
+                    res = self.duck.ground_pick_with_beak()
+                    self.mood.on_action_success("ground_pick")
+                    return res, []
+                if self.duck.policy != "walk" or self.duck.fallen:
+                    st = self.duck.ensure_standing()
+                    if not st.get("ok"):
+                        return st, []
+                if skill in ("kick_left", "kick_right"):
+                    # Pollen Robotics kick_network calibration: stand still with head neutral for 650ms before kicking!
+                    self.duck.head(0.0, 0.0, 0.0, 0.0, alpha=0.5)
+                    time.sleep(0.65)
+                res = self.duck.do(skill, wait_s=1.3)
+                self.mood.on_action_success(skill)
+                return {"ok": True, "skill": skill, "robot": res}, []
+
+            if fn == "set_light":
+                on = bool(args.get("on", True))
+                color = str(args.get("color") or "white")
+                return {"ok": True, "on": on, "color": color, "robot": self.duck.flashlight(on, color=color)}, []
+
+            if fn == "quack":
+                snd = str(args.get("sound") or "chirp")
+                return {"ok": True, "sound": snd, "robot": self.duck.sound(snd)}, []
+
+            if fn == "special_mode":
+                mode = str(args.get("mode") or "")
+                on = bool(args.get("on", True))
+                if mode == "laser_chase":
+                    res = self.duck.set_laser_track(on)
+                elif mode == "soccer":
+                    res = self.duck.set_soccer(on, autonomous=on)
+                elif mode == "theremin":
+                    res = self.duck.set_theremin(on)
+                elif mode == "wander":
+                    if on and not self.duck.allow_walking:
+                        return {"ok": False, "reason": "Enable Floor Mode first"}, []
+                    res = self.duck.set_native_autonomy(on)
+                else:
+                    return {"ok": False, "error": f"unknown mode {mode}"}, []
+                return {"ok": True, "mode": mode, "on": on, "robot": res}, []
+
+            return {"ok": False, "error": f"unknown tool {fn}"}, []
+        except Exception as e:
+            logger.warning("Action %s error: %s", fn, e)
+            return {"ok": False, "error": str(e)}, []

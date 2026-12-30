@@ -1,0 +1,38 @@
+# Local secrets & personal robot config (NEVER commit!)
+.env
+.env.*
+!.env.example
+memory.json
+memory.json.tmp
+
+# Python environment & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Downloaded AI model weights (fetch via scripts/download_models.py)
+models/
+weights/
+*.gguf
+*.onnx
+*.pt
+*.pth
+*.bin
+
+# Logs, captures & temporary media
+*.log
+*.png
+*.jpg
+*.jpeg
+*.mp4
+*.wav
+*.mp3
+/tmp/
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
