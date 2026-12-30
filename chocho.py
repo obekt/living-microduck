@@ -334,6 +334,7 @@ class ChoCho:
         self.allow_walking = True
         self.last_action = "idle"
         self.last_action_ts = 0.0
+        self.head_hold_until = 0.0
         self.on_mute_mic: Optional[Any] = None
 
         # Live full robot state & kinematics
@@ -700,26 +701,29 @@ class ChoCho:
             yaw = max(-0.6, min(0.6, (0.5 - x_norm) * 1.1))
             pitch = max(-0.35, min(0.35, (y_norm - 0.5) * 0.8))
             self.head(0.0, pitch, yaw, 0.0, alpha=0.45)
+            self.head_hold_until = time.monotonic() + 5.0
             return {"ok": True, "fallback": True, "yaw": round(yaw, 2), "pitch": round(pitch, 2)}
         self._record(f"look_at({x_norm:.2f},{y_norm:.2f})")
+        self.head_hold_until = time.monotonic() + 5.0
         res = self._call("robot.look", target, timeout=2.5)
         return {"ok": True, "target": target, "robot": res}
 
-    def look_preset(self, target: str) -> str:
+    def look_preset(self, target: str, hold_s: float = 5.0) -> str:
         presets = {
-            "up": (0.0, -0.38, 0.0, 0.0),
-            "down": (0.28, 0.35, 0.0, 0.0),
+            "up": (0.0, -0.42, 0.0, 0.0),
+            "down": (0.28, 0.38, 0.0, 0.0),
             "floor": (0.35, 0.45, 0.0, 0.0),
-            "left": (0.0, -0.05, 0.55, 0.08),
-            "right": (0.0, -0.05, -0.55, -0.08),
+            "left": (0.0, -0.04, 0.68, 0.10),
+            "right": (0.0, -0.04, -0.68, -0.10),
             "center": (0.0, -0.08, 0.0, 0.0),
-            "curious": (0.05, -0.12, 0.15, 0.32),
+            "curious": (0.05, -0.12, 0.18, 0.34),
         }
         vals = presets.get(target, presets["center"])
         self._record(f"look:{target}")
-        for _ in range(6):
-            self.head(*vals, alpha=0.35)
-            time.sleep(0.05)
+        self.head_hold_until = time.monotonic() + max(0.0, float(hold_s))
+        for _ in range(7):
+            self.head(*vals, alpha=0.40)
+            time.sleep(0.04)
         return f"looked {target}"
 
     def look(self, x: float = 0.8, y: float = 0.0, z: float = 0.1, neck_pitch: float = 0.0) -> Any:
@@ -731,10 +735,122 @@ class ChoCho:
         )
 
     def pose(self, z: float = 0.0, roll: float = 0.0, pitch: float = 0.0, active: bool = True) -> bool:
-        return self._notify(
-            "robot.pose",
-            {"z": float(z), "roll": float(roll), "pitch": float(pitch), "active": bool(active)},
-        )
+        params = {"z": float(z), "roll": float(roll), "pitch": float(pitch), "active": bool(active)}
+        if not active:
+            # Ensure pose-release ALWAYS reaches robotd (stuck active=True silently locks out robot.move!)
+            try:
+                self._call("robot.pose", params, timeout=1.5)
+                return True
+            except Exception:
+                pass
+        return self._notify("robot.pose", params)
+
+    def walk_distance(
+        self,
+        direction: str = "forward",
+        meters: float = 0.6,
+        fast: bool = False,
+        force: bool = False,
+        obstacle_stop_cm: int = 24,
+    ) -> dict[str, Any]:
+        """Closed-loop odometry distance walk/run with straight-line IMU heading hold & ToF obstacle protection!
+        Handles natural living-pet commands like 'run 2 meters ahead', 'go back 1 meter', 'step left'!
+        """
+        if not self.allow_walking and not force:
+            return {"ok": False, "reason": "desk_safe_mode_enabled"}
+
+        if self.policy != "walk" or self.fallen:
+            st = self.ensure_standing()
+            if not st.get("ok"):
+                return {"ok": False, "reason": st.get("reason", f"could_not_stand (policy={self.policy})")}
+
+        direction = direction.lower().strip()
+        target_m = max(0.15, min(5.0, float(meters)))
+
+        # Pure sideways strafing barely grips smooth laminate -> always pivot 90° and walk forward briskly!
+        if direction in ("left", "right"):
+            turn_res = self.turn_degrees(90.0 if direction == "left" else -90.0, force=force)
+            if not turn_res.get("ok"):
+                return turn_res
+            direction = "forward"
+
+        if direction == "forward":
+            vx, vy = (0.40 if fast else 0.30), 0.0
+        elif direction == "backward":
+            vx, vy = (-0.30 if fast else -0.24), 0.0
+        elif direction == "left":
+            vx, vy = 0.0, (0.28 if fast else 0.22)
+        elif direction == "right":
+            vx, vy = 0.0, (-0.28 if fast else -0.22)
+        else:
+            vx, vy = (0.40 if fast else 0.30), 0.0
+
+        # Generous timeout scaled to real walking speed + acceleration ramp
+        est_speed = max(0.16, abs(vx) * 0.65 + abs(vy) * 0.45)
+        max_dur = max(1.6, min(16.0, target_m / est_speed + 1.5))
+
+        self._move_stop.clear()
+        self.pose(0.0, 0.0, 0.0, active=False)
+        self._mute_mic(min(max_dur, 1.5))
+        self._record(f"{'run' if fast else 'walk'}({direction},{target_m:.2f}m)")
+
+        # Level head forward while running/walking so ToF & camera watch ahead clearly
+        self.head(0.0, -0.06, 0.0, 0.0, alpha=0.45)
+        self.head_hold_until = time.monotonic() + 1.5
+
+        start_xy = self.odom_xy
+        hold_yaw = self.yaw
+        t0 = time.monotonic()
+        stopped_obstacle = False
+        obs_cm: Optional[int] = None
+        traveled = 0.0
+
+        while (time.monotonic() - t0) < max_dur and not self._move_stop.is_set() and not self.fallen and not self.picked_up:
+            # Refresh short mic mute while actively walking footsteps (still lets loud "Stop!" interrupt!)
+            dx = self.odom_xy[0] - start_xy[0]
+            dy = self.odom_xy[1] - start_xy[1]
+            if direction == "forward":
+                traveled = dx * math.cos(hold_yaw) + dy * math.sin(hold_yaw)
+            elif direction == "backward":
+                traveled = -(dx * math.cos(hold_yaw) + dy * math.sin(hold_yaw))
+            else:
+                traveled = math.hypot(dx, dy)
+
+            if traveled >= (target_m - 0.04):
+                break
+
+            if vx > 0.03:
+                c = self.tof.corridor_cm if self.tof.corridor_cm is not None else self.tof.center_cm
+                if c is not None and c < obstacle_stop_cm:
+                    stopped_obstacle = True
+                    obs_cm = c
+                    break
+
+            # Gentle closed-loop heading hold so 2-meter runs stay dead-straight!
+            yaw_err = math.atan2(math.sin(hold_yaw - self.yaw), math.cos(hold_yaw - self.yaw))
+            vyaw = max(-1.1, min(1.1, yaw_err * 2.2)) if abs(yaw_err) > math.radians(4.0) else 0.0
+
+            # Smooth deceleration in final 20cm so ChoCho stops cleanly without stumbling!
+            rem = max(0.0, target_m - traveled)
+            scale = 0.65 if rem < 0.22 else 1.0
+            self._notify("robot.move", {"vx": vx * scale, "vy": vy * scale, "vyaw": vyaw})
+            time.sleep(0.045)
+
+        for _ in range(5):
+            self._notify("robot.move", {"vx": 0.0, "vy": 0.0, "vyaw": 0.0})
+            time.sleep(0.03)
+
+        return {
+            "ok": not self.fallen,
+            "direction": direction,
+            "target_m": round(target_m, 2),
+            "traveled_m": round(max(0.0, traveled), 2),
+            "fast": fast,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "stopped_obstacle": stopped_obstacle,
+            "obstacle_cm": obs_cm,
+            "aborted": self._move_stop.is_set(),
+        }
 
     def move_sync(
         self,
@@ -761,7 +877,8 @@ class ChoCho:
         vyaw = max(-2.2, min(2.2, float(vyaw)))
 
         self._move_stop.clear()
-        self._mute_mic(duration_s + 0.6)
+        self.pose(0.0, 0.0, 0.0, active=False)
+        self._mute_mic(0.55)
         self._record(f"move(vx={vx:.2f},vy={vy:.2f},vyaw={vyaw:.2f},{duration_s:.1f}s)")
 
         start = time.monotonic()
@@ -772,6 +889,7 @@ class ChoCho:
         obs_cm = None
 
         while time.monotonic() < end and not self._move_stop.is_set() and not self.fallen:
+            self._mute_mic(0.45)
             if vx > 0.03:
                 c = self.tof.corridor_cm if self.tof.corridor_cm is not None else self.tof.center_cm
                 if c is not None and c < obstacle_stop_cm:
@@ -818,7 +936,8 @@ class ChoCho:
         max_dur = max(0.8, min(3.8, abs(target_deg) / 35.0 + 0.6))
 
         self._move_stop.clear()
-        self._mute_mic(max_dur + 0.5)
+        self.pose(0.0, 0.0, 0.0, active=False)
+        self._mute_mic(0.55)
         self._record(f"turn({target_deg:+.0f}deg)")
 
         start_yaw = self.yaw
@@ -828,6 +947,7 @@ class ChoCho:
         t0 = time.monotonic()
 
         while (time.monotonic() - t0) < max_dur and not self._move_stop.is_set() and not self.fallen:
+            self._mute_mic(0.45)
             cur = self.yaw
             step = math.atan2(math.sin(cur - prev_yaw), math.cos(cur - prev_yaw))
             prev_yaw = cur

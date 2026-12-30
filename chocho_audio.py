@@ -181,9 +181,9 @@ class ChoChoSpeaker:
             return 0.0
 
         with self._lock:
-            # Pre-mute immediately BEFORE synthesis so the ~400ms Kokoro delay cannot trigger self-interrupts!
+            # Pre-mute briefly BEFORE synthesis so the ~400ms Kokoro delay cannot trigger self-interrupts!
             if self.on_mute_mic:
-                self.on_mute_mic(1.8)
+                self.on_mute_mic(1.0)
             t0 = time.monotonic()
             k = self._get_kokoro()
             samples, sr = k.create(clean, voice=self.voice, speed=self.speed, lang="en-us")
@@ -197,7 +197,7 @@ class ChoChoSpeaker:
             logger.info("TTS %.2fs in %.0fms (%s): %r", dur_s, (time.monotonic() - t0) * 1000, self.voice, clean)
 
             if self.on_mute_mic:
-                self.on_mute_mic(dur_s + 0.95)
+                self.on_mute_mic(dur_s + 0.40)
 
             self.is_speaking = True
             pcm16 = (samples * 32767.0).astype("<i2").tobytes()

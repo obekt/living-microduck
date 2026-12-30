@@ -13,6 +13,8 @@ Runs underneath the LLM brain so ChoCho feels ALIVE like Wall-E / Anki Vector:
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import math
 import random
@@ -21,6 +23,7 @@ import time
 from typing import Any, Callable, Optional
 
 import cv2
+import httpx
 import numpy as np
 
 from chocho import ChoCho
@@ -179,6 +182,7 @@ class LivingReflexEngine:
         self._smooth_pitch = -0.12
         self._latest_frame_bgr: Optional[np.ndarray] = None
         self._latest_frame_lock = threading.Lock()
+        self._vlm_http = httpx.Client(timeout=12.0)
         self._follow_lost_frames = 0
         self._follow_cmd: list[float] = [0.0, 0.0, 0.0]
         self._follow_hb_stop = threading.Event()
@@ -378,8 +382,13 @@ class LivingReflexEngine:
             self._phone_seen_since = 0.0
 
         # 6. Live Eye Contact + Expressive Wall-E Idle Breathing/Glances
-        # Suppress head glances while holding an item in beak (prevents dropping it!)
-        if self.eye_contact_enabled and now >= self._hearing_perk_until and not self.duck.beak_grip.holds:
+        # Respect explicit look commands ("look left", "look up", Click-to-Look) AND beak grip hold!
+        if (
+            self.eye_contact_enabled
+            and now >= self._hearing_perk_until
+            and now >= self.duck.head_hold_until
+            and not self.duck.beak_grip.holds
+        ):
             if people:
                 target = max(people, key=lambda d: d.h_norm * d.conf)
                 err_x = 0.5 - target.x_norm
@@ -466,10 +475,11 @@ class LivingReflexEngine:
             self.duck.pose(z=-0.015, roll=0.0, pitch=-0.12, active=True)
             self.duck.head(-0.1, -0.25, 0.0, 0.25, alpha=0.5)
             time.sleep(0.75)
-            self.duck.pose(z=0.0, roll=0.0, pitch=0.0, active=False)
-            self.duck.flashlight(False, color="yellow")
         except Exception as e:
             logger.debug("startle reflex err: %s", e)
+        finally:
+            self.duck.pose(z=0.0, roll=0.0, pitch=0.0, active=False)
+            self.duck.flashlight(False, color="yellow")
 
     def _free_will_stroll(self) -> None:
         try:
@@ -629,10 +639,213 @@ class LivingReflexEngine:
 
             return {"ok": False, "error": f"unknown stunt {stunt}"}
         finally:
+            self.duck.pose(z=0.0, roll=0.0, pitch=0.0, active=False)
             self.duck.head(0.0, -0.10, 0.0, 0.0, alpha=0.35)
             self.active_behavior = "living_idle"
 
-    # ---- Blazing-Fast 58 FPS Open-Vocab Hunt & Act (5-8s Beer Can Kick!) ----
+    # ---- Gemma 4 E4B VLM Grounding Fallback (spots ANY arbitrary object YOLOWorld misses!) ----
+
+    def _vlm_locate_on_floor(self, img_bgr: np.ndarray, target: str) -> Optional[Detection]:
+        """Ask local Gemma 4 E4B (~0.7s) to locate an arbitrary floor object when YOLOWorld-s misses it."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "found": {"type": "boolean"},
+                "x_center_pct": {"type": "integer"},
+                "bottom_y_pct": {"type": "integer"},
+            },
+            "required": ["found", "x_center_pct", "bottom_y_pct"],
+            "additionalProperties": False,
+        }
+        try:
+            small = cv2.resize(img_bgr, (480, 270)) if img_bgr.shape[1] > 480 else img_bgr
+            ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+            if not ok:
+                return None
+            b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+            t0 = time.monotonic()
+            r = self._vlm_http.post(
+                "http://127.0.0.1:18080/v1/chat/completions",
+                json={
+                    "model": "gemma-4-e4b",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": "floor_loc", "strict": True, "schema": schema},
+                    },
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            {
+                                "type": "text",
+                                "text": (
+                                    f"Is there a '{target}' clearly sitting on the floor in this photo "
+                                    f"(ignore walls, cabinets, chairs, sofas, or objects on tables/shelves)? "
+                                    f"If yes, set found=true and estimate where its bottom touches the floor as percentages 0..100: "
+                                    f"x_center_pct (0=far left, 50=center, 100=far right) and bottom_y_pct (0=top, 100=bottom). "
+                                    f"If not clearly on the floor, set found=false."
+                                ),
+                            },
+                        ],
+                    }],
+                    "temperature": 0.0,
+                    "max_tokens": 50,
+                },
+            )
+            r.raise_for_status()
+            out = json.loads(r.json()["choices"][0]["message"]["content"])
+            dt_ms = (time.monotonic() - t0) * 1000
+            logger.info("Gemma4 VLM Floor-Locate %r (%.0fms): %s", target, dt_ms, out)
+            if not out.get("found"):
+                return None
+            xn = max(0.05, min(0.95, float(out.get("x_center_pct", 50)) / 100.0))
+            by = max(0.35, min(0.99, float(out.get("bottom_y_pct", 75)) / 100.0))
+            h, w = img_bgr.shape[:2]
+            cx, cy_b = int(xn * w), int(by * h)
+            det = Detection(
+                label=f"vlm:{target}",
+                conf=0.80,
+                x_norm=xn,
+                y_norm=max(0.1, by - 0.10),
+                w_norm=0.14,
+                h_norm=0.18,
+                bottom_y_norm=by,
+                xyxy=(max(0, cx - 35), max(0, cy_b - 55), min(w - 1, cx + 35), cy_b),
+            )
+            self._enrich_3d([det])
+            return det
+        except Exception as e:
+            logger.debug("VLM floor locate error: %s", e)
+            return None
+
+    def _vlm_approach_and_act(
+        self,
+        target: str,
+        action: str,
+        first_det: Detection,
+        abort_evt: threading.Event,
+    ) -> dict[str, Any]:
+        """Gemma-4 VLM + Hardware ToF + Odometry closed-loop approach for objects YOLOWorld-s can't detect!"""
+        self.duck.flashlight(True, color="cyan", brightness=0.85)
+        self.duck.sound("inquire")
+        det: Optional[Detection] = first_det
+        locked_foot_y = 0.055 if (det.x_norm <= 0.50) else -0.055
+        last_x = det.x_norm
+        last_dist_m: Optional[float] = None
+        arrived = False
+
+        for step in range(8):
+            if abort_evt.is_set() or self.duck.fallen or self.duck.picked_up:
+                return {"ok": False, "aborted": True}
+            if det is None:
+                try:
+                    img = self.duck.grab_frame_bgr(max_width=640)
+                    det = self._vlm_locate_on_floor(img, target)
+                except Exception:
+                    det = None
+                if det is None:
+                    for _ in range(5):
+                        self.duck.head(0.32, 0.45, 0.0, 0.0, alpha=0.55)
+                        time.sleep(0.03)
+                    time.sleep(0.35)
+                    try:
+                        img = self.duck.grab_frame_bgr(max_width=640)
+                        det = self._vlm_locate_on_floor(img, target)
+                    except Exception:
+                        det = None
+                if det is None:
+                    c_cm = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
+                    # If previous step was already <= 45cm and we just stepped forward into it, it slipped right under our toes!
+                    if step >= 1 and ((last_dist_m is not None and last_dist_m <= 0.45) or (c_cm is not None and c_cm <= 28)):
+                        logger.info("VLM target slipped right under toes (prev_dist=%s ToF=%s) -> ARRIVED!", last_dist_m, c_cm)
+                        arrived = True
+                        break
+                    break
+
+            last_x = det.x_norm
+            c_cm = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
+            dist_pre = (c_cm / 100.0) if (c_cm is not None and 10 <= c_cm <= 160) else det.ahead_m
+            err_deg = (0.50 - det.x_norm) * 60.0
+
+            # If already within 38cm and reasonably in front: ONE single combined turn (centering + foot offset!)
+            if action in ("kick", "pick_up") and dist_pre is not None and dist_pre <= 0.38 and abs(err_deg) < 22.0:
+                foot_deg = (-10.0 if locked_foot_y >= 0.0 else 10.0) if action == "kick" else 0.0
+                net_deg = err_deg + foot_deg
+                logger.info("VLM Final Kick Lineup: x=%.2f dist=%.2fm net_turn=%+.0f°", det.x_norm, dist_pre, net_deg)
+                if abs(net_deg) >= 5.0:
+                    self.duck.turn_degrees(net_deg)
+                    time.sleep(0.22)
+                need = max(0.0, dist_pre - 0.095)
+                if need >= 0.03:
+                    self.duck.walk_distance("forward", meters=need, fast=False, obstacle_stop_cm=9)
+                arrived = True
+                break
+
+            # Otherwise center cleanly first before walking forward
+            if abs(err_deg) >= 5.0:
+                self.duck.turn_degrees(err_deg)
+                time.sleep(0.32)
+                if abs(err_deg) >= 15.0:
+                    det = None
+                    continue
+
+            c_cm = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
+            dist_m = (c_cm / 100.0) if (c_cm is not None and 10 <= c_cm <= 160) else det.ahead_m
+            if dist_m is not None:
+                last_dist_m = dist_m
+            logger.info("VLM Approach step %d: x=%.2f err=%.0f° dist=%s ToF=%s", step + 1, det.x_norm, err_deg, dist_m, c_cm)
+
+            if action == "approach" and dist_m is not None and dist_m <= 0.30:
+                arrived = True
+                break
+
+            chunk_m = min(0.45, max(0.18, (dist_m - 0.18) * 0.65)) if dist_m is not None else 0.32
+            res_w = self.duck.walk_distance("forward", meters=chunk_m, fast=False, obstacle_stop_cm=12)
+            if last_dist_m is not None:
+                last_dist_m = max(0.0, last_dist_m - float(res_w.get("traveled_m") or 0.0))
+            if res_w.get("stopped_obstacle"):
+                arrived = True
+                break
+            pitch = 0.36 if (dist_m is not None and dist_m < 0.55) else 0.24
+            for _ in range(5):
+                self.duck.head(0.24 if pitch > 0.30 else 0.0, pitch, 0.0, 0.0, alpha=0.55)
+                time.sleep(0.03)
+            time.sleep(0.32)
+            det = None
+
+        self.duck.flashlight(False, color="cyan")
+        if abort_evt.is_set() or self.duck.fallen or self.duck.picked_up:
+            return {"ok": False, "aborted": True}
+
+        if action == "kick":
+            if not arrived:
+                self.duck.do("curious", wait_s=0.8)
+                self.speaker.speak(f"I lost sight of the {target} before reaching it!")
+                return {"ok": False, "found": True, "arrived": False, "target": target}
+            for _ in range(5):
+                self.duck.head(0.0, 0.0, 0.0, 0.0, alpha=0.5)
+                time.sleep(0.03)
+            time.sleep(0.60)
+            skill = "kick_left" if locked_foot_y >= 0.0 else "kick_right"
+            logger.info("VLM Firing %s (last_x=%.2f)", skill, last_x)
+            self.duck.do(skill, wait_s=1.3)
+            if not self.duck.fallen:
+                self.duck.sound("wheee")
+                self.duck.do("laugh", wait_s=0.8)
+                self.mood.on_action_success(f"kicked {target}")
+            return {"ok": not self.duck.fallen, "found": True, "arrived": True, "action": skill, "target": target, "via": "vlm"}
+
+        if action == "pick_up":
+            res = self.duck.ground_pick_with_beak()
+            return {**res, "found": True, "arrived": arrived, "target": target, "via": "vlm"}
+
+        self.duck.sound("greet")
+        self.duck.do("excited", wait_s=0.9)
+        self.mood.on_action_success(f"approached {target}")
+        return {"ok": True, "found": True, "arrived": arrived, "action": "approach", "target": target, "via": "vlm"}
+
+    # ---- Blazing-Fast 80 FPS Open-Vocab + Gemma 4 VLM Fallback Hunt & Act ----
 
     def fast_hunt_and_act(
         self,
@@ -643,6 +856,7 @@ class LivingReflexEngine:
         """Real-time YOLOWorld visual servoing: 360° fast sweep -> curved approach -> kick/pick_up/greet!"""
         if not self.duck.allow_walking:
             return {"ok": False, "reason": "Floor Mode is OFF"}
+        self.duck.pose(z=0.0, roll=0.0, pitch=0.0, active=False)
         if self.duck.policy != "walk" or self.duck.fallen:
             st = self.duck.ensure_standing()
             if not st.get("ok"):
@@ -767,26 +981,56 @@ class LivingReflexEngine:
                 self.duck.flashlight(True, color="green", brightness=0.85)
                 self.duck.sound("inquire")
             else:
-                # Only rotate body if target wasn't anywhere in the front 150° cone (6 clean 60° steps)
-                for step in range(6):
+                # Before turning in circles, ask Gemma 4 E4B VLM (~0.7s) directly on the front & toe views!
+                # Gemma 4 understands arbitrary custom cartons/boxes/objects that tiny 25MB YOLOWorld-s misses!
+                vlm_det: Optional[Detection] = None
+                if not is_person and not abort_evt.is_set() and not self.duck.fallen and not self.duck.picked_up:
+                    for v_lbl, v_head in [("vlm-front", (0.0, head_pitch, 0.0, 0.0)), ("vlm-toes", (0.32, 0.45, 0.0, 0.0))]:
+                        for _ in range(5):
+                            self.duck.head(*v_head, alpha=0.55)
+                            time.sleep(0.03)
+                        time.sleep(0.32)
+                        try:
+                            v_img = self.duck.grab_frame_bgr(max_width=640)
+                            vlm_det = self._vlm_locate_on_floor(v_img, target)
+                        except Exception:
+                            vlm_det = None
+                        if vlm_det is not None:
+                            logger.info("Found %r via %s -> switching to Gemma4 VLM guided approach!", target, v_lbl)
+                            return self._vlm_approach_and_act(target, action, vlm_det, abort_evt)
+                    for _ in range(5):
+                        self.duck.head(0.0, head_pitch, 0.0, 0.0, alpha=0.55)
+                        time.sleep(0.03)
+
+                # If STILL not in front: at most 3 crisp 90° turns (never 6 mindless circles!), checking YOLO + VLM!
+                for step in range(3):
                     if abort_evt.is_set() or self.duck.fallen or self.duck.picked_up:
                         return {"ok": False, "aborted": True}
                     self.duck.flashlight(True, color="yellow", brightness=0.5)
                     c = self.duck.tof.center_cm
                     if c is not None and c < 30:
                         self.duck.move_sync(vx=-0.20, vy=0.0, vyaw=0.0, duration_s=0.35)
-                    self.duck.turn_degrees(-60.0)
+                    self.duck.turn_degrees(-90.0)
                     time.sleep(0.36)
                     det = _grab_and_find(conf=0.16, floor_filter=True, searching=True)
-                    logger.info("YOLO Body-Scan %d/6 for %r -> %s", step + 1, target, det)
+                    logger.info("YOLO Body-Scan %d/3 for %r -> %s", step + 1, target, det)
                     if det is not None:
                         self.duck.flashlight(True, color="green", brightness=0.85)
                         self.duck.sound("inquire")
                         break
+                    if not is_person:
+                        try:
+                            v_img = self.duck.grab_frame_bgr(max_width=640)
+                            vlm_det = self._vlm_locate_on_floor(v_img, target)
+                        except Exception:
+                            vlm_det = None
+                        if vlm_det is not None:
+                            logger.info("Found %r via VLM on Body-Scan %d/3!", target, step + 1)
+                            return self._vlm_approach_and_act(target, action, vlm_det, abort_evt)
 
             if det is None:
                 self.duck.flashlight(False, color="yellow")
-                return {"ok": False, "found": False, "reason": f"YOLO did not see {target}"}
+                return {"ok": False, "found": False, "reason": f"Neither YOLO nor Gemma 4 saw {target}"}
 
             # Phase 2: SILKY-SMOOTH 22 Hz CLOSED-LOOP IMU-HEADING visual servoing!
             # Instead of open-loop blind spinning between frames (which causes left/right overshoot!),
@@ -799,9 +1043,9 @@ class LivingReflexEngine:
                     a += 2.0 * math.pi
                 return a
 
-            def _det_bearing(d: Detection) -> float:
+            def _det_bearing(d: Detection, foot_offset_y: float = 0.0) -> float:
                 if d.ahead_m is not None and d.left_m is not None and d.ahead_m > 0.05:
-                    return math.atan2(d.left_m, d.ahead_m)
+                    return math.atan2(d.left_m - foot_offset_y, d.ahead_m)
                 return (0.5 - d.x_norm) * math.radians(60.0)
 
             servo_state: dict[str, Any] = {
@@ -864,8 +1108,15 @@ class LivingReflexEngine:
             tick_num = 0
             track_pitch = 0.36 if started_looking_down else (head_pitch if not is_person else -0.24)
             max_chase_s = 28.0
-            # Pollen's exact factory kick_x_m = 0.15 m (stop at 16.5cm -> 2cm braking coast lands dead on 14.5-15cm!)
-            target_ahead_m = 0.165 if action == "kick" else (0.15 if action == "pick_up" else (0.50 if is_person else 0.24))
+            # Account for front-edge vs object-center (+3cm) + laminate foot slip (+3cm) so foot swings THROUGH target!
+            target_ahead_m = 0.105 if action == "kick" else (0.12 if action == "pick_up" else (0.50 if is_person else 0.24))
+
+            # Lock chosen kick foot ONCE (+5.5cm left foot OR -5.5cm right foot) so ChoCho never flips
+            # between feet at y≈0 and puts the object squarely on the kicking foot instead of between its legs!
+            locked_foot_y: Optional[float] = None
+            if action == "kick":
+                init_y = last_left_m if last_left_m is not None else (0.5 - det.x_norm)
+                locked_foot_y = 0.055 if init_y >= 0.0 else -0.055
 
             def _under_beak_est() -> tuple[Optional[float], Optional[float]]:
                 """Project odometry displacement onto heading to track object under the beak to ±1cm!"""
@@ -898,29 +1149,39 @@ class LivingReflexEngine:
                         # If the target slipped below the camera lens at <= 38cm, glide smoothly straight
                         # in using live odometry until est_rem_m reaches kick_x_m = 14.5cm!
                         if action in ("kick", "pick_up") and est_rem_m is not None and est_rem_m <= 0.38:
-                            if est_rem_m <= target_ahead_m or (c_cm is not None and c_cm <= 13):
+                            foot_y = locked_foot_y if (action == "kick" and locked_foot_y is not None) else 0.0
+                            y_foot_err = ((est_left_m - foot_y) if (action == "kick" and est_left_m is not None) else 0.0)
+                            # Require BOTH forward arrival (<=16.5cm) AND foot alignment (±2.5cm of kicking foot)!
+                            fwd_ok = (est_rem_m <= target_ahead_m) or (c_cm is not None and c_cm <= 9)
+                            lat_ok = (abs(y_foot_err) <= 0.025) or (lost_dur >= 2.2)
+                            if fwd_ok and lat_ok:
                                 logger.info(
-                                    "YOLO 3D Under-Beak ARRIVED! (est_rem=%.1fcm est_left=%s c_cm=%s)",
+                                    "YOLO 3D Under-Beak ARRIVED! (est_rem=%.1fcm est_left=%s foot_y=%+.1fcm c_cm=%s)",
                                     est_rem_m * 100,
                                     None if est_left_m is None else f"{est_left_m*100:+.1f}cm",
+                                    foot_y * 100,
                                     c_cm,
                                 )
                                 arrived = True
                                 arrived_by_slip = True
                                 break
-                            if lost_dur < 3.0:
-                                foot_y = 0.05 if (est_left_m is None or est_left_m >= 0.0) else -0.05
-                                vy_cmd = max(-0.18, min(0.18, ((est_left_m or 0.0) - foot_y) * 1.4)) if action == "kick" else 0.0
+                            if lost_dur < 3.4:
+                                if action == "kick" and abs(y_foot_err) > 0.015:
+                                    # Strong enough lateral strafe to actually shift 5cm onto the kicking foot!
+                                    raw_vy = y_foot_err * 3.8
+                                    vy_cmd = max(-0.22, min(0.22, raw_vy if abs(raw_vy) >= 0.14 else (0.14 if raw_vy > 0 else -0.14)))
+                                else:
+                                    vy_cmd = 0.0
                                 servo_state["mode"] = "track"
-                                servo_state["vx"] = 0.18
+                                servo_state["vx"] = 0.0 if fwd_ok else 0.18
                                 servo_state["vy"] = vy_cmd
                                 vel_active.set()
                                 if tick_num % 4 == 1:
                                     logger.info(
-                                        "Under-Beak Odom Glide #%d: est_rem=%.1fcm est_left=%s vy=%+.2f ToF=%s",
+                                        "Under-Beak Odom Glide #%d: est_rem=%.1fcm est_left=%s goal_y=%+.1fcm vx=%.2f vy=%+.2f ToF=%s",
                                         tick_num, est_rem_m * 100,
                                         None if est_left_m is None else f"{est_left_m*100:+.1f}cm",
-                                        vy_cmd, c_cm,
+                                        foot_y * 100, servo_state["vx"], vy_cmd, c_cm,
                                     )
                                 time.sleep(0.05)
                                 continue
@@ -987,7 +1248,14 @@ class LivingReflexEngine:
                     max_seen_h = max(max_seen_h, med_h)
                     max_seen_w = max(max_seen_w, med_w)
                     err = 0.5 - det.x_norm  # + = target on LEFT -> turn LEFT (+vyaw)
-                    bearing = _det_bearing(det)
+                    # Inside final 75cm for kicks, aim directly for the locked kicking foot (±5.5cm) so
+                    # walking straight brings the object onto the swinging foot, NOT the gap between legs!
+                    aim_foot_y = (
+                        locked_foot_y
+                        if (action == "kick" and locked_foot_y is not None and est_rem_m is not None and est_rem_m <= 0.75)
+                        else 0.0
+                    )
+                    bearing = _det_bearing(det, foot_offset_y=aim_foot_y)
                     # Delay-compensated yaw: align H.264 video capture time (~180ms lag) with live IMU yaw!
                     frame_yaw = self.duck.yaw_at(time.monotonic() - 0.18)
                     raw_goal = _wrap_pi(frame_yaw + bearing)
@@ -1021,7 +1289,7 @@ class LivingReflexEngine:
                             and est_rem_m <= (target_ahead_m + 0.015)
                             and (est_left_m is None or abs(est_left_m) <= 0.085)
                         )
-                        close_by_tof = (c_cm is not None and c_cm <= 13)
+                        close_by_tof = (c_cm is not None and c_cm <= 9)
                         clipped_no_3d = (
                             est_rem_m is None
                             and looked_down
@@ -1055,12 +1323,14 @@ class LivingReflexEngine:
                                 arrived = True
                                 break
 
-                    # Smooth continuous bipedal stride + Pollen foot-lineup strafe (y = ±5cm) inside final 42cm!
+                    # Smooth continuous bipedal stride + locked kicking-foot lineup strafe (y = ±5.5cm) inside final 45cm!
                     is_near = (est_rem_m is not None and est_rem_m <= 0.45) or (med_w >= 0.12 or det.bottom_y_norm >= 0.88)
                     vy_cmd = 0.0
-                    if action == "kick" and is_near and est_left_m is not None:
-                        foot_y = 0.05 if est_left_m >= 0.0 else -0.05
-                        vy_cmd = max(-0.18, min(0.18, (est_left_m - foot_y) * 1.4))
+                    if action == "kick" and is_near and est_left_m is not None and locked_foot_y is not None:
+                        y_foot_err = est_left_m - locked_foot_y
+                        if abs(y_foot_err) > 0.015:
+                            raw_vy = y_foot_err * 3.5
+                            vy_cmd = max(-0.22, min(0.22, raw_vy if abs(raw_vy) >= 0.14 else (0.14 if raw_vy > 0 else -0.14)))
                     servo_state["mode"] = "track"
                     servo_state["vx"] = 0.19 if is_near else 0.32
                     servo_state["vy"] = vy_cmd
@@ -1093,9 +1363,9 @@ class LivingReflexEngine:
 
             if action == "kick":
                 c_now = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
-                if final_rem_m is not None and final_rem_m > 0.165 and (c_now is None or c_now > 14):
-                    # Closed-loop odometry step: walk exact remaining cm to kick_x_m = 14.5cm (no dead-stop timer guess!)
-                    need_m = min(0.18, final_rem_m - 0.145)
+                if final_rem_m is not None and final_rem_m > 0.125 and (c_now is None or c_now > 10):
+                    # Closed-loop odometry step: walk exact remaining cm to target_ahead_m = 10.5cm
+                    need_m = min(0.18, final_rem_m - 0.105)
                     x0, y0 = self.duck.odom_xy
                     yaw0 = self.duck.yaw
                     t_step = time.monotonic()
@@ -1117,8 +1387,10 @@ class LivingReflexEngine:
                     self.duck.head(0.0, 0.0, 0.0, 0.0, alpha=0.5)
                     time.sleep(0.03)
                 time.sleep(0.60)  # Exact Pollen ready_ms = 600ms neutral-head settle!
-                # Pick foot from exact 3D lateral offset if available, else image x!
-                if final_left_m is not None:
+                # Pick foot from locked_foot_y / exact 3D lateral offset if available, else image x!
+                if locked_foot_y is not None and final_left_m is not None and abs(final_left_m) < 0.02:
+                    skill = "kick_left" if locked_foot_y >= 0.0 else "kick_right"
+                elif final_left_m is not None:
                     skill = "kick_left" if final_left_m >= 0.0 else "kick_right"
                 else:
                     skill = "kick_left" if last_x <= 0.50 else "kick_right"

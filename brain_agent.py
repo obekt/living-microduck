@@ -112,9 +112,10 @@ PLAN_SCHEMA: dict[str, Any] = {
                         "properties": {
                             "tool": {"const": "walk"},
                             "direction": {"type": "string", "enum": ["forward", "backward", "left", "right"]},
-                            "seconds": {"type": "number"},
+                            "meters": {"type": "number"},
+                            "fast": {"type": "boolean"},
                         },
-                        "required": ["tool", "direction", "seconds"],
+                        "required": ["tool", "direction", "meters", "fast"],
                         "additionalProperties": False,
                     },
                     {
@@ -289,11 +290,18 @@ class AutonomousBrain:
             f"Rules:\n"
             f"- `heard`: exact short English transcript of what the human spoke (or empty string \"\" if audio is just background noise/unintelligible).\n"
             f"- If the audio is ONLY background noise, coughing, or unintelligible gibberish, return {{\"heard\":\"\",\"say\":\"\",\"actions\":[]}}!\n"
-            f"- `say`: ultra-snappy FIRST-PERSON spoken reaction (2 to 8 words MAX! Playful, cheeky, Wall-E energy! NEVER say 'I will do X now', 'How can I help', or the literal word 'Quack'—use the `quack` tool for real duck chirps!). ONLY say 'I see it!' if the object is actually visible in the camera image or `live_detector_sees` right now—otherwise say 'Let me look!' or 'Hunting for it!'. NEVER include code, tool names, or emojis.\n"
+            f"- `say`: ultra-snappy FIRST-PERSON spoken reaction (2 to 8 words MAX! Playful, cheeky, Wall-E energy! NEVER say 'I will do X now', 'How can I help', or the literal word 'Quack'—use the `quack` tool for real duck chirps!). BE HONEST ABOUT VISION: if the human asks 'do you see the X?' and `live_detector_sees` is `none` (or doesn't show X on the floor), say honestly 'Nope, I do not see it yet!' — NEVER lie and claim 'I see it!'! NEVER include code, tool names, or emojis.\n"
             f"- {floor_note}\n"
-            f"- Tools: choreograph_stunt('dance'|'tantrum'|'peekaboo'|'celebrate'|'investigate'), find_and_act(target, action='kick'|'pick_up'|'approach'), "
-            f"follow_me(on), walk(direction,seconds), turn(direction,degrees), look(target), scan_room(), do_emotion(emotion), "
-            f"do_skill(kick_left|kick_right|ground_pick), stand_up(), sit_down(), set_light(on,color), quack(sound), remember_note(note), special_mode(mode,on).\n"
+            f"- Tools: walk(direction='forward'|'backward'|'left'|'right', meters=0.2..5.0, fast=true|false), turn(direction='left'|'right', degrees=15..180), look(target='up'|'down'|'floor'|'left'|'right'|'center'|'curious'), "
+            f"choreograph_stunt('dance'|'tantrum'|'peekaboo'|'celebrate'|'investigate'), find_and_act(target, action='kick'|'pick_up'|'approach'), "
+            f"follow_me(on), scan_room(), do_emotion(emotion), do_skill(kick_left|kick_right|ground_pick), stand_up(), sit_down(), set_light(on,color), quack(sound), remember_note(note), special_mode(mode,on).\n"
+            f"- Living-pet movement examples:\n"
+            f"  * 'run 2 meters ahead' / 'sprint forward 2m' -> walk(direction='forward', meters=2.0, fast=true)\n"
+            f"  * 'walk forward' / 'go ahead' -> walk(direction='forward', meters=0.8, fast=false)\n"
+            f"  * 'go back' / 'back up' / 'step back 1 meter' -> walk(direction='backward', meters=0.6 or 1.0, fast=false)\n"
+            f"  * 'step left' / 'move right' -> walk(direction='left'|'right', meters=0.35, fast=false) (or requested meters)\n"
+            f"  * 'look left' / 'look right' / 'look up' / 'look down' / 'look at the floor' -> look(target='left'|'right'|'up'|'down'|'floor')\n"
+            f"  * 'turn left' / 'turn right' / 'turn around' -> turn(direction, degrees=90 or 180)\n"
             f"- Use simple clean noun targets for find_and_act (e.g. 'box', 'carton', 'beer can', 'bottle', 'ball', 'shoe', 'person'). If `live_detector_sees` lists a REAL object (NOT 'none') right in front of you and the human says 'kick this'/'kick it', use that object label; otherwise use the noun the human named! NEVER copy 'none', 'empty floor', or sensor tags into `target`!\n"
             f"- CRITICAL: For ANY request to find, search, kick, or pick up an object, call ONE single find_and_act(target='...', action='approach'|'kick'|'pick_up')!\n"
             f"- For 'dance' -> choreograph_stunt('dance')! For 'be grumpy'/'tantrum' -> choreograph_stunt('tantrum')! For 'peekaboo'/'be shy' -> choreograph_stunt('peekaboo')! For 'celebrate' -> choreograph_stunt('celebrate')! For 'check this out'/'investigate' -> choreograph_stunt('investigate')!\n"
@@ -302,7 +310,7 @@ class AutonomousBrain:
             f"- For 'turn around' / 'spin around' -> turn(direction='right', degrees=180).\n"
             f"- If the human explicitly says 'behind you' -> turn(direction='right', degrees=180) then find_and_act(target, action). Otherwise NEVER add a turn before find_and_act — find_and_act already checks straight ahead, checks its toes, and searches 360°!\n"
             f"- For 'come here' / 'come to me' -> find_and_act(target='person', action='approach').\n"
-            f"- For casual greetings ('hey ChoCho') -> lively quack/emotion ('greet'/'curious') + fun 3-5 word reply!"
+            f"- For casual greetings ('ChoCho', 'hey ChoCho', 'hi') -> ONLY a quick 1-second quack('greet') or do_emotion('curious') + snappy 2-4 word reply ('Yeah? What is up?') — NEVER run long stunts like celebrate or dance on a simple greeting so you stay ready for the next command!"
         )
 
     def _sensor_context(self) -> str:
@@ -476,6 +484,8 @@ class AutonomousBrain:
 
             heard = str(plan.get("heard") or user_text or "").strip()
             say_text = str(plan.get("say") or "").strip()
+            # Strip literal spoken "Quack!" so ChoCho sounds like a Pixar robot instead of TTS reading "quack"
+            say_text = re.sub(r"\bquack[!.,?]*\s*", "", say_text, flags=re.IGNORECASE).strip()
             actions = list(plan.get("actions") or [])
             logger.info("Gemma4 Plan (%.0fms): heard=%r say=%r actions=%s", dt_ms, heard, say_text, actions)
 
@@ -516,6 +526,44 @@ class AutonomousBrain:
                     self.duck.stop()
                     self.speaker.speak("Stopping!")
                     return {"ok": True, "reply": "Stopping!", "tools": [{"name": "stop"}]}
+
+            # Safety net: if Gemma spoke an affirmative reply ("Turning around now!") but accidentally returned actions=[],
+            # synthesize the obvious direct living-pet action so ChoCho NEVER talks without acting!
+            if not actions and heard:
+                hl = heard.lower().strip(" .,!?")
+                if any(p in hl for p in ("turn around", "spin around")):
+                    actions = [{"tool": "turn", "direction": "right", "degrees": 180}]
+                elif "turn left" in hl:
+                    actions = [{"tool": "turn", "direction": "left", "degrees": 90}]
+                elif "turn right" in hl:
+                    actions = [{"tool": "turn", "direction": "right", "degrees": 90}]
+                elif "stand up" in hl or "get up" in hl:
+                    actions = [{"tool": "stand_up"}]
+                elif "sit down" in hl:
+                    actions = [{"tool": "sit_down"}]
+                elif "look left" in hl:
+                    actions = [{"tool": "look", "target": "left"}]
+                elif "look right" in hl:
+                    actions = [{"tool": "look", "target": "right"}]
+                elif "look up" in hl:
+                    actions = [{"tool": "look", "target": "up"}]
+                elif "look down" in hl or "look at the floor" in hl:
+                    actions = [{"tool": "look", "target": "floor"}]
+                elif any(p in hl for p in ("go back", "back up", "walk back", "step back")):
+                    actions = [{"tool": "walk", "direction": "backward", "meters": 0.6, "fast": False}]
+                elif any(p in hl for p in ("go forward", "walk forward", "go ahead", "run forward", "just run")):
+                    is_fast = any(w in hl for w in ("run", "sprint", "fast", "zoom"))
+                    m_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:m|meter|metre)", hl)
+                    dist_m = float(m_match.group(1)) if m_match else (1.5 if is_fast else 0.8)
+                    actions = [{"tool": "walk", "direction": "forward", "meters": dist_m, "fast": is_fast}]
+                elif "dance" in hl:
+                    actions = [{"tool": "choreograph_stunt", "stunt": "dance"}]
+                elif "follow me" in hl:
+                    actions = [{"tool": "follow_me", "on": True}]
+                elif "stop following" in hl:
+                    actions = [{"tool": "follow_me", "on": False}]
+                if actions:
+                    logger.info("Synthesized missing direct pet action from heard=%r -> %s", heard, actions)
 
             # Talk-While-Acting for almost EVERY physical action so ChoCho moves IMMEDIATELY while talking!
             speech_thread: Optional[threading.Thread] = None
@@ -594,6 +642,7 @@ class AutonomousBrain:
                 self._emit({"type": "tool_start", "name": fn, "args": args, "step": 1})
 
                 res, imgs = self._execute_action(fn, args)
+                logger.info("Action done: %s -> %s", fn, res)
                 executed_tools.append({"name": fn, "args": args, "result": res})
                 self._emit({"type": "tool_done", "name": fn, "args": args, "result": res})
                 if imgs:
@@ -715,12 +764,18 @@ class AutonomousBrain:
 
             if fn == "walk":
                 direction = str(args.get("direction") or "forward")
-                seconds = float(args.get("seconds") or 1.4)
-                if direction in ("left", "right"):
-                    self.duck.turn_degrees(85.0 if direction == "left" else -85.0)
-                    return self.duck.move_sync(vx=0.36, vy=0.0, vyaw=0.0, duration_s=seconds, obstacle_stop_cm=22), []
-                vx = 0.36 if direction == "forward" else -0.26
-                return self.duck.move_sync(vx=vx, vy=0.0, vyaw=0.0, duration_s=seconds, obstacle_stop_cm=22), []
+                meters = float(args.get("meters") or args.get("seconds") or 0.7)
+                fast = bool(args.get("fast", False))
+                self.hunting = True
+                self._hunt_started_ts = time.monotonic()
+                try:
+                    res = self.duck.walk_distance(direction=direction, meters=meters, fast=fast, obstacle_stop_cm=24)
+                    if res.get("stopped_obstacle") and not self._abort_evt.is_set():
+                        self.duck.sound("inquire")
+                        self.speaker.speak("Whoa, obstacle in my way!")
+                    return res, []
+                finally:
+                    self.hunting = False
 
             if fn == "turn":
                 direction = str(args.get("direction") or "left")
