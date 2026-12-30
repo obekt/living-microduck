@@ -25,20 +25,33 @@ MODEL_PATH = str(Path(__file__).resolve().parent / "models" / "vision" / "yolov8
 DEFAULT_CLASSES = [
     "person",
     "cell phone",
+    "drink box",
+    "juice box",
+    "milk carton",
     "beer can",
     "soda can",
     "bottle",
     "cup",
     "ball",
     "shoe",
+    "toy",
     "dog",
     "cat",
 ]
 
 # Expand colloquial voice target names into clean open-vocab detection aliases
 TARGET_SYNONYMS: dict[str, list[str]] = {
-    "beer can": ["beer can", "soda can", "aluminum can", "drink can"],
-    "can": ["beer can", "soda can", "aluminum can", "drink can"],
+    "cardboard box": ["drink box", "juice box", "milk carton", "small box", "carton", "package", "beer can", "cardboard box"],
+    "box": ["drink box", "juice box", "milk carton", "small box", "carton", "package", "beer can", "soda can"],
+    "small box": ["drink box", "juice box", "milk carton", "small box", "carton", "package", "beer can", "soda can"],
+    "carton": ["drink box", "juice box", "milk carton", "carton", "beer can", "soda can"],
+    "drink": ["drink box", "juice box", "milk carton", "beer can", "soda can", "bottle"],
+    "juice": ["juice box", "drink box", "milk carton", "beer can", "soda can"],
+    "drink box": ["drink box", "juice box", "milk carton", "carton", "beer can", "soda can"],
+    "juice box": ["juice box", "drink box", "milk carton", "carton", "beer can", "soda can"],
+    "package": ["drink box", "juice box", "small box", "carton", "package", "beer can"],
+    "beer can": ["beer can", "soda can", "aluminum can", "drink can", "drink box"],
+    "can": ["beer can", "soda can", "aluminum can", "drink can", "drink box"],
     "beer": ["beer can", "beer bottle", "drink can", "bottle"],
     "person": ["person"],
     "human": ["person"],
@@ -48,6 +61,9 @@ TARGET_SYNONYMS: dict[str, list[str]] = {
     "ball": ["ball", "soccer ball", "tennis ball", "sports ball"],
     "shoe": ["shoe", "sneaker", "slipper", "boot"],
     "bottle": ["bottle", "water bottle", "beer bottle"],
+    "this": ["drink box", "juice box", "milk carton", "beer can", "soda can", "bottle", "cup", "ball", "shoe", "toy", "small box"],
+    "thing": ["drink box", "juice box", "milk carton", "beer can", "soda can", "bottle", "cup", "ball", "shoe", "toy", "small box"],
+    "object": ["drink box", "juice box", "milk carton", "beer can", "soda can", "bottle", "cup", "ball", "shoe", "toy", "small box"],
 }
 
 

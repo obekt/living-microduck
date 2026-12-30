@@ -11,6 +11,7 @@ Also provides:
 
 from __future__ import annotations
 
+import collections
 import io
 import json
 import logging
@@ -341,6 +342,7 @@ class ChoCho:
         self.fallen = False
         self.picked_up = False
         self.yaw = 0.0
+        self._yaw_hist: collections.deque[tuple[float, float]] = collections.deque(maxlen=60)
         self.odom_xy: tuple[float, float] = (0.0, 0.0)
         self.trunk_height_m: float = 0.118
         self.video_info: dict[str, Any] = {}
@@ -373,10 +375,26 @@ class ChoCho:
     @property
     def transport(self) -> str:
         if self.native.connected:
-            return "native_9443"
+            return self.native.mode
         if self.latest_state is not None and self.policy != "unknown":
             return "ssh_tunnel"
         return "offline"
+
+    def yaw_at(self, ts: float) -> float:
+        """Return ChoCho's closest recorded odometry yaw at monotonic timestamp `ts` (compensates WebRTC video lag!)."""
+        hist = list(self._yaw_hist)
+        if not hist:
+            return self.yaw
+        best_yaw = hist[-1][1]
+        best_dt = abs(hist[-1][0] - ts)
+        for t_s, y in reversed(hist):
+            dt = abs(t_s - ts)
+            if dt <= best_dt:
+                best_dt = dt
+                best_yaw = y
+            else:
+                break
+        return best_yaw
 
     def _get_tof_beams(self) -> list[list[float]]:
         return self.native.tof_beams if self.native.tof_beams else self.tof_beams
@@ -401,6 +419,7 @@ class ChoCho:
         odom = p.get("odom") or {}
         if "yaw" in odom:
             self.yaw = float(odom["yaw"])
+            self._yaw_hist.append((time.monotonic(), self.yaw))
         pos = odom.get("position")
         if is_vec(pos, 3):
             self.odom_xy = (float(pos[0]), float(pos[1]))

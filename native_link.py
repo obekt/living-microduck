@@ -34,6 +34,7 @@ logger = logging.getLogger("native_link")
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 GATEWAY_PORT = 9443
+SSH_WEBRTC_URL = "ws://127.0.0.1:18443"
 MAX_RECORD = 16 * 1024
 NOISE_PATTERN = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 CLIENT_PROOF = b"microduck client confirmed v1"
@@ -159,8 +160,40 @@ class _NoiseSignaller:
                 return json.loads(raw.decode("utf-8"))
 
 
+class _PlainWsSignaller:
+    """Plain WebSocket signaller for SSH-forwarded local port 8443 (30 FPS WebRTC without factory QR card!)."""
+
+    def __init__(self, url: str = SSH_WEBRTC_URL):
+        self.url = url
+        self._ws: Any = None
+
+    async def open(self) -> None:
+        import websockets
+        self._ws = await websockets.connect(self.url, open_timeout=3.0, close_timeout=1.5)
+
+    async def send(self, payload: dict[str, Any]) -> None:
+        await self._ws.send(json.dumps(payload))
+
+    async def message(self) -> dict[str, Any]:
+        raw = await self._ws.recv()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        return json.loads(raw)
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+
 class NativeDuckLink:
-    """Thread-safe background WebRTC + Noise port-9443 client for MicroDuck (zero 5s pin press!)."""
+    """Thread-safe background 30 FPS WebRTC client:
+      1. Zero-Pin-Press Native Port 9443 (Noise_NNpsk0_25519_ChaChaPoly_SHA256) when setup code is set
+      2. Automatic SSH-forwarded local Port 8443 (ws://127.0.0.1:18443) fallback for 30 FPS H.264 video!
+    """
 
     def __init__(
         self,
@@ -175,6 +208,7 @@ class NativeDuckLink:
         self.setup_code: str = ""
 
         self.connected: bool = False
+        self.mode: str = "offline"  # "native_9443" | "ssh_webrtc" | "offline"
         self.last_error: str = "not configured"
         self.video_info: dict[str, Any] = {}
         self.rotation: int = 0
@@ -252,43 +286,66 @@ class NativeDuckLink:
         finally:
             loop.close()
 
+    async def _probe_ssh_webrtc(self) -> bool:
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 18443), timeout=0.6)
+            w.close()
+            try:
+                await w.wait_closed()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
     async def _supervisor(self) -> None:
         while not self._stop.is_set():
-            if not self.configured:
-                self.connected = False
-                assert self._reconfig_evt is not None
-                self._reconfig_evt.clear()
-                try:
-                    await asyncio.wait_for(self._reconfig_evt.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    pass
-                continue
+            use_noise = self.configured
+            if not use_noise:
+                if not await self._probe_ssh_webrtc():
+                    self.connected = False
+                    self.mode = "offline"
+                    assert self._reconfig_evt is not None
+                    self._reconfig_evt.clear()
+                    try:
+                        await asyncio.wait_for(self._reconfig_evt.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
             try:
-                await self._connect_once()
+                await self._connect_once(use_noise=use_noise)
             except Exception as e:
                 self.last_error = str(e) or type(e).__name__
-                logger.debug("Native port-9443 link retry (%s): %s", self.host, self.last_error)
+                logger.debug("WebRTC link retry (%s): %s", "9443" if use_noise else "18443", self.last_error)
             finally:
                 self.connected = False
+                self.mode = "offline"
                 self._channel = None
                 for fut in list(self._pending.values()):
                     if not fut.done():
-                        fut.set_exception(ConnectionError("Native WebRTC channel closed"))
+                        fut.set_exception(ConnectionError("WebRTC channel closed"))
                 self._pending.clear()
             if not self._stop.is_set():
                 await asyncio.sleep(2.5)
 
-    async def _connect_once(self) -> None:
+    async def _connect_once(self, use_noise: bool = True) -> None:
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
         from aiortc.sdp import candidate_from_sdp
 
-        assert self.psk is not None
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(self.host, GATEWAY_PORT), timeout=4.5)
-        try:
+        writer = None
+        plain_signal: Optional[_PlainWsSignaller] = None
+        if use_noise:
+            assert self.psk is not None
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(self.host, GATEWAY_PORT), timeout=4.5)
             nc = await asyncio.wait_for(_authenticate(reader, writer, self.robot_id, self.psk), timeout=6.0)
-            signal = _NoiseSignaller(reader, writer, nc)
+            signal: Any = _NoiseSignaller(reader, writer, nc)
             await asyncio.wait_for(signal.open(), timeout=8.0)
+        else:
+            plain_signal = _PlainWsSignaller(SSH_WEBRTC_URL)
+            await asyncio.wait_for(plain_signal.open(), timeout=4.0)
+            signal = plain_signal
 
+        try:
             pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[]))
             ready = asyncio.Event()
             ended = asyncio.Event()
@@ -394,8 +451,12 @@ class NativeDuckLink:
                     logger.debug("Native tof.stream note: %s", e)
 
                 self.connected = True
+                self.mode = "native_9443" if use_noise else "ssh_webrtc"
                 self.last_error = ""
-                logger.info("Native port-9443 WebRTC link CONNECTED to %s (%s) — zero pin press!", self.robot_id, self.host)
+                if use_noise:
+                    logger.info("Native port-9443 WebRTC link CONNECTED to %s (%s) — zero pin press!", self.robot_id, self.host)
+                else:
+                    logger.info("SSH-forwarded 30 FPS WebRTC link CONNECTED via %s!", SSH_WEBRTC_URL)
 
                 assert self._reconfig_evt is not None
                 self._reconfig_evt.clear()
@@ -411,11 +472,14 @@ class NativeDuckLink:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await pc.close()
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            if plain_signal is not None:
+                await plain_signal.close()
 
     async def _video_reader(self, track: Any) -> None:
         while True:

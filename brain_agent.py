@@ -258,6 +258,7 @@ class AutonomousBrain:
         self._active_window_until = 0.0
         self.busy = False
         self.hunting = False
+        self._hunt_started_ts = 0.0
         self.status = "idle"
         self.last_heard = ""
         self.last_reply = ""
@@ -288,16 +289,18 @@ class AutonomousBrain:
             f"Rules:\n"
             f"- `heard`: exact short English transcript of what the human spoke (or empty string \"\" if audio is just background noise/unintelligible).\n"
             f"- If the audio is ONLY background noise, coughing, or unintelligible gibberish, return {{\"heard\":\"\",\"say\":\"\",\"actions\":[]}}!\n"
-            f"- `say`: ultra-snappy FIRST-PERSON spoken reaction (2 to 8 words MAX! Playful, cheeky, Wall-E energy! NEVER say 'I will do X now', 'How can I help', or the literal word 'Quack'—use the `quack` tool for real duck chirps!). NEVER include code, tool names, or emojis.\n"
+            f"- `say`: ultra-snappy FIRST-PERSON spoken reaction (2 to 8 words MAX! Playful, cheeky, Wall-E energy! NEVER say 'I will do X now', 'How can I help', or the literal word 'Quack'—use the `quack` tool for real duck chirps!). ONLY say 'I see it!' if the object is actually visible in the camera image or `live_detector_sees` right now—otherwise say 'Let me look!' or 'Hunting for it!'. NEVER include code, tool names, or emojis.\n"
             f"- {floor_note}\n"
             f"- Tools: choreograph_stunt('dance'|'tantrum'|'peekaboo'|'celebrate'|'investigate'), find_and_act(target, action='kick'|'pick_up'|'approach'), "
             f"follow_me(on), walk(direction,seconds), turn(direction,degrees), look(target), scan_room(), do_emotion(emotion), "
             f"do_skill(kick_left|kick_right|ground_pick), stand_up(), sit_down(), set_light(on,color), quack(sound), remember_note(note), special_mode(mode,on).\n"
-            f"- Use simple clean noun targets for find_and_act (e.g. 'beer can', 'person', 'bottle', 'ball', 'shoe'). NEVER copy sensor tags into `target`!\n"
+            f"- Use simple clean noun targets for find_and_act (e.g. 'box', 'carton', 'beer can', 'bottle', 'ball', 'shoe', 'person'). If `live_detector_sees` lists a REAL object (NOT 'none') right in front of you and the human says 'kick this'/'kick it', use that object label; otherwise use the noun the human named! NEVER copy 'none', 'empty floor', or sensor tags into `target`!\n"
             f"- CRITICAL: For ANY request to find, search, kick, or pick up an object, call ONE single find_and_act(target='...', action='approach'|'kick'|'pick_up')!\n"
             f"- For 'dance' -> choreograph_stunt('dance')! For 'be grumpy'/'tantrum' -> choreograph_stunt('tantrum')! For 'peekaboo'/'be shy' -> choreograph_stunt('peekaboo')! For 'celebrate' -> choreograph_stunt('celebrate')! For 'check this out'/'investigate' -> choreograph_stunt('investigate')!\n"
             f"- For 'theremin'/'sing with my hand' -> special_mode('theremin', on=true). For 'chase laser' -> special_mode('laser_chase', on=true). For 'play soccer' -> special_mode('soccer', on=true). For 'wander'/'explore' -> special_mode('wander', on=true).\n"
             f"- For 'follow me' -> follow_me(on=true). For 'stop following' -> follow_me(on=false).\n"
+            f"- For 'turn around' / 'spin around' -> turn(direction='right', degrees=180).\n"
+            f"- If the human explicitly says 'behind you' -> turn(direction='right', degrees=180) then find_and_act(target, action). Otherwise NEVER add a turn before find_and_act — find_and_act already checks straight ahead, checks its toes, and searches 360°!\n"
             f"- For 'come here' / 'come to me' -> find_and_act(target='person', action='approach').\n"
             f"- For casual greetings ('hey ChoCho') -> lively quack/emotion ('greet'/'curious') + fun 3-5 word reply!"
         )
@@ -326,7 +329,7 @@ class AutonomousBrain:
                     seen_parts.append(f"{d.label} on the {side}")
             seen_str = ", ".join(seen_parts)
         else:
-            seen_str = "empty floor"
+            seen_str = "none"
 
         follow_str = "ON" if (self.reflex and self.reflex.follow_mode) else "OFF"
         beak_str = " | beak_holding=TRUE (holding an object in beak!)" if self.duck.beak_grip.holds else ""
@@ -375,7 +378,15 @@ class AutonomousBrain:
         """
         if not self._lock.acquire(blocking=False):
             if self.hunting:
-                logger.info("Voice interrupt during active hunt/stunt -> aborting & switching!")
+                hunt_age = time.monotonic() - self._hunt_started_ts
+                # Ignore faint servo/footstep clanks and startup TTS bleed during the first 1.5s of a hunt
+                if hunt_age < 1.5 or peak < 0.0075:
+                    logger.info(
+                        "Ignoring low/early audio during active hunt (age=%.2fs dur=%.2fs peak=%.5f)",
+                        hunt_age, dur_s, peak,
+                    )
+                    return {"ok": False, "busy": True, "ignored_hunt_noise": True}
+                logger.info("Voice interrupt during active hunt/stunt (peak=%.5f) -> aborting & switching!", peak)
                 self.abort_current()
                 if not self._lock.acquire(timeout=1.4):
                     return {"ok": False, "busy": True}
@@ -468,10 +479,12 @@ class AutonomousBrain:
             actions = list(plan.get("actions") or [])
             logger.info("Gemma4 Plan (%.0fms): heard=%r say=%r actions=%s", dt_ms, heard, say_text, actions)
 
-            # Ignore empty or non-speech noise turns cleanly (Gemma sets heard="" or echoes prompt/sensors on noise!)
+            # Ignore empty, non-English TV/room noise hallucinations (Cyrillic/Hangul/CJK), or prompt echoes cleanly!
             noise_heard = re.sub(r"[\s\.\,\!\?\-\(\)\[\]]+", "", heard.lower())
+            has_non_latin = bool(re.search(r"[\u0400-\u04FF\uAC00-\uD7AF\u3040-\u30FF\u4E00-\u9FFF\u0600-\u06FF]", heard))
             if wav_bytes is not None and (
                 not noise_heard
+                or has_non_latin
                 or heard.lstrip().startswith("[")
                 or "sensors:" in heard.lower()
                 or "posture=" in heard.lower()
@@ -533,6 +546,15 @@ class AutonomousBrain:
             idx = 0
             while idx < len(actions):
                 cur = dict(actions[idx])
+                if cur.get("tool") == "find_and_act":
+                    tgt_low = str(cur.get("target") or "").lower().strip()
+                    if tgt_low in ("", "none", "empty", "empty floor", "floor", "nothing", "unknown"):
+                        for kw in ("carton", "juice", "drink", "beer can", "can", "bottle", "ball", "shoe", "cup", "box", "toy", "person"):
+                            if kw in heard_low:
+                                cur["target"] = kw
+                                break
+                        else:
+                            cur["target"] = "object"
                 if cur.get("tool") == "find_and_act" and cur.get("action") == "approach":
                     if idx + 1 < len(actions) and actions[idx + 1].get("tool") == "do_skill":
                         sk = str(actions[idx + 1].get("skill") or "")
@@ -548,6 +570,16 @@ class AutonomousBrain:
                         cur["action"] = "pick_up"
                 fused_actions.append(cur)
                 idx += 1
+            # If the human explicitly said "behind you", spin 180° first; otherwise strip unwanted pre-turns before find_and_act!
+            if "behind you" in heard_low and fused_actions and fused_actions[0].get("tool") == "find_and_act":
+                fused_actions.insert(0, {"tool": "turn", "direction": "right", "degrees": 180})
+            elif (
+                len(fused_actions) >= 2
+                and fused_actions[0].get("tool") == "turn"
+                and fused_actions[1].get("tool") == "find_and_act"
+                and not any(w in heard_low for w in ("behind", "turn", "left", "right", "around", "back"))
+            ):
+                fused_actions.pop(0)
             actions = fused_actions
 
             # Execute physical actions in sequence
@@ -623,6 +655,7 @@ class AutonomousBrain:
                 if self.reflex is None:
                     return {"ok": False, "reason": "reflex engine unavailable"}, []
                 self.hunting = True  # allows instant voice interrupt during stunts too!
+                self._hunt_started_ts = time.monotonic()
                 try:
                     return self.reflex.run_stunt(stunt, self._abort_evt), []
                 finally:
@@ -642,6 +675,7 @@ class AutonomousBrain:
                 if self.reflex is None:
                     return {"ok": False, "reason": "reflex tracker unavailable"}, []
                 self.hunting = True
+                self._hunt_started_ts = time.monotonic()
                 try:
                     res = self.reflex.fast_hunt_and_act(target, action, self._abort_evt)
                     if not res.get("found") and not res.get("aborted") and res.get("ok") is False:

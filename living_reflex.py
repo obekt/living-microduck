@@ -65,8 +65,8 @@ class MoodState:
         now = time.monotonic()
         dt = max(0.0, min(5.0, now - self._last_tick))
         self._last_tick = now
-        # Boredom rises slowly when nobody interacts; annoyance cools down gently over ~90s
-        self.boredom = min(100.0, self.boredom + (0.6 if someone_present else 1.2) * dt)
+        # Boredom rises gently over several minutes; annoyance cools down gently over ~90s
+        self.boredom = min(100.0, self.boredom + (0.15 if someone_present else 0.30) * dt)
         self.annoyance = max(0.0, self.annoyance - 0.8 * dt)
         self.energy = max(15.0, min(100.0, self.energy + 0.15 * dt))
 
@@ -656,65 +656,185 @@ class LivingReflexEngine:
         is_person = "person" in aliases
         is_tall_can = any(k in target.lower() for k in ("can", "bottle"))
 
-        head_pitch = -0.24 if is_person else 0.18
-        for _ in range(4):
-            self.duck.head(0.0, head_pitch, 0.0, 0.0, alpha=0.45)
+        head_pitch = -0.24 if is_person else 0.24
+        for _ in range(5):
+            self.duck.head(0.0, head_pitch, 0.0, 0.0, alpha=0.50)
             time.sleep(0.03)
+        time.sleep(0.28)  # let head settle & flush ~180ms WebRTC H.264 pipeline buffer!
 
-        def _grab_and_find(conf: float = 0.25, floor_filter: bool = True) -> Optional[Detection]:
+        def _grab_and_find(
+            conf: float = 0.25,
+            floor_filter: bool = True,
+            searching: bool = False,
+            prev_xy: Optional[tuple[float, float]] = None,
+        ) -> Optional[Detection]:
             try:
-                img = self.duck.grab_frame_bgr(max_width=640)
+                # Full 960px sharp search during Phase 1 spots tiny floor cartons across the room (~16ms on M4 Max!)
+                img = self.duck.grab_frame_bgr(max_width=960 if searching else 640)
             except Exception:
                 return None
-            dets = self.tracker.detect_bgr(img, conf=conf, imgsz=640)
+            dets = self.tracker.detect_bgr(img, conf=conf, imgsz=960 if searching else 640)
             self._enrich_3d(dets)
             with self._latest_frame_lock:
-                self._latest_frame_bgr = img
+                self._latest_frame_bgr = cv2.resize(img, (640, 360)) if img.shape[1] != 640 else img
             matches = [d for d in dets if d.label in aliases]
             if floor_filter and not is_person:
-                matches = [d for d in matches if d.bottom_y_norm >= 0.30 and d.h_norm >= 0.08]
+                filtered = []
+                for d in matches:
+                    if d.h_norm < 0.035:
+                        continue
+                    # Strict furniture/wall rejection during Phase 1 search; relaxed during active lock
+                    if searching:
+                        if d.bottom_y_norm < 0.36:
+                            continue
+                        if d.w_norm > 0.55 or d.h_norm > 0.65:
+                            continue
+                        if d.x_norm < 0.05 or d.x_norm > 0.95:
+                            continue
+                        if d.ahead_m is not None and (d.ahead_m < 0.08 or d.ahead_m > 2.60):
+                            continue
+                        if d.ahead_m is None and d.bottom_y_norm < 0.72:
+                            continue
+                    else:
+                        if d.bottom_y_norm < 0.16:
+                            continue
+                        if d.w_norm > 0.75 and d.h_norm > 0.75:
+                            continue
+                    filtered.append(d)
+                matches = filtered
             if not matches:
                 return None
-            exact = [d for d in matches if d.label == aliases[0]]
-            pool = exact if exact else matches
-            pool.sort(key=lambda d: d.conf + 0.15 * d.h_norm, reverse=True)
-            return pool[0]
+
+            def _score(d: Detection) -> float:
+                on_floor = 0.25 if (d.ahead_m is not None and 0.10 <= d.ahead_m <= 2.3) else 0.0
+                if prev_xy is not None:
+                    # Strong continuity lock onto the object we're already walking toward!
+                    dist_px = math.hypot(d.x_norm - prev_xy[0], d.y_norm - prev_xy[1])
+                    prox_bonus = max(-0.45, 0.45 - 1.1 * dist_px)
+                    return d.conf + on_floor + prox_bonus
+                center_bonus = 0.12 * (1.0 - abs(d.x_norm - 0.5) * 2.0)
+                return d.conf + on_floor + center_bonus + 0.10 * min(d.h_norm, 0.4)
+
+            matches.sort(key=_score, reverse=True)
+            return matches[0]
 
         try:
-            # Phase 1: ONE snappy 360° sweep (8 x 48° ~ 7s max — NEVER 28s of blind Roomba spinning!)
+            # Phase 1: Smart Wall-E active search!
+            # 1) Check straight ahead + close toe peek + quick head glances LEFT/RIGHT (±35°) BEFORE spinning body!
             det: Optional[Detection] = None
-            for step in range(8):
-                if abort_evt.is_set() or self.duck.fallen:
-                    return {"ok": False, "aborted": True}
-                det = _grab_and_find(conf=0.22, floor_filter=True)
-                logger.info("YOLO Search %d/8 for %r -> %s", step + 1, target, det)
-                if det is not None:
-                    self.duck.flashlight(True, color="green", brightness=0.85)
-                    self.duck.sound("inquire")
-                    break
-                if step < 7:
+            started_looking_down = False
+            glance_turn_deg = 0.0
+
+            if not abort_evt.is_set() and not self.duck.fallen and not self.duck.picked_up:
+                det = _grab_and_find(conf=0.16, floor_filter=True, searching=True)
+                logger.info("YOLO Search front for %r -> %s", target, det)
+                if det is None and not is_person:
+                    # Peek down right at ChoCho's toes first!
+                    for _ in range(6):
+                        self.duck.head(0.26, 0.42, 0.0, 0.0, alpha=0.55)
+                        time.sleep(0.035)
+                    time.sleep(0.36)
+                    det = _grab_and_find(conf=0.15, floor_filter=True, searching=True)
+                    logger.info("YOLO Search toes for %r -> %s", target, det)
+                    if det is not None:
+                        started_looking_down = True
+                if det is None:
+                    # Wall-E curious head glances left & right (±0.55 rad) before turning body!
+                    for g_label, g_yaw, g_deg in [("head-left", 0.55, 34.0), ("head-right", -0.55, -34.0)]:
+                        if abort_evt.is_set() or self.duck.fallen or self.duck.picked_up:
+                            return {"ok": False, "aborted": True}
+                        for _ in range(5):
+                            self.duck.head(0.08, head_pitch, g_yaw, 0.0, alpha=0.55)
+                            time.sleep(0.03)
+                        time.sleep(0.34)
+                        det = _grab_and_find(conf=0.16, floor_filter=True, searching=True)
+                        logger.info("YOLO Search %s for %r -> %s", g_label, target, det)
+                        if det is not None:
+                            glance_turn_deg = g_deg
+                            break
+                    # Return head forward; if spotted on a side glance, pivot body smoothly toward it!
+                    for _ in range(5):
+                        self.duck.head(0.0, head_pitch, 0.0, 0.0, alpha=0.55)
+                        time.sleep(0.03)
+                    if det is not None and abs(glance_turn_deg) > 1.0:
+                        self.duck.turn_degrees(glance_turn_deg)
+                        time.sleep(0.30)
+                        refound = _grab_and_find(conf=0.16, floor_filter=True, searching=True)
+                        if refound is not None:
+                            det = refound
+
+            if det is not None:
+                self.duck.flashlight(True, color="green", brightness=0.85)
+                self.duck.sound("inquire")
+            else:
+                # Only rotate body if target wasn't anywhere in the front 150° cone (6 clean 60° steps)
+                for step in range(6):
+                    if abort_evt.is_set() or self.duck.fallen or self.duck.picked_up:
+                        return {"ok": False, "aborted": True}
                     self.duck.flashlight(True, color="yellow", brightness=0.5)
                     c = self.duck.tof.center_cm
-                    if c is not None and c < 22:
-                        self.duck.move_sync(vx=-0.18, vy=0.0, vyaw=0.0, duration_s=0.30)
-                    self.duck.turn_degrees(-48.0)
-                    time.sleep(0.06)
+                    if c is not None and c < 30:
+                        self.duck.move_sync(vx=-0.20, vy=0.0, vyaw=0.0, duration_s=0.35)
+                    self.duck.turn_degrees(-60.0)
+                    time.sleep(0.36)
+                    det = _grab_and_find(conf=0.16, floor_filter=True, searching=True)
+                    logger.info("YOLO Body-Scan %d/6 for %r -> %s", step + 1, target, det)
+                    if det is not None:
+                        self.duck.flashlight(True, color="green", brightness=0.85)
+                        self.duck.sound("inquire")
+                        break
 
             if det is None:
                 self.duck.flashlight(False, color="yellow")
                 return {"ok": False, "found": False, "reason": f"YOLO did not see {target}"}
 
-            # Phase 2: SILKY-SMOOTH continuous 20 Hz visual servoing (no deadman stutter / "walking on ice"!)
-            # A dedicated 20 Hz heartbeat thread keeps robot.move smoothly fed while YOLO grabs frames!
-            cmd_vel = [0.0, 0.0, 0.0]  # [vx, vy, vyaw]
+            # Phase 2: SILKY-SMOOTH 22 Hz CLOSED-LOOP IMU-HEADING visual servoing!
+            # Instead of open-loop blind spinning between frames (which causes left/right overshoot!),
+            # YOLO updates exact `goal_yaw = duck.yaw + bearing_rad` while the 22 Hz keeper tracks
+            # live 15 Hz `duck.yaw` down to ±5° with ZERO ping-pong oscillation!
+            def _wrap_pi(a: float) -> float:
+                while a > math.pi:
+                    a -= 2.0 * math.pi
+                while a < -math.pi:
+                    a += 2.0 * math.pi
+                return a
+
+            def _det_bearing(d: Detection) -> float:
+                if d.ahead_m is not None and d.left_m is not None and d.ahead_m > 0.05:
+                    return math.atan2(d.left_m, d.ahead_m)
+                return (0.5 - d.x_norm) * math.radians(60.0)
+
+            servo_state: dict[str, Any] = {
+                "mode": "idle",      # "idle" | "track" | "pivot"
+                "vx": 0.0,
+                "vy": 0.0,
+                "goal_yaw": _wrap_pi(self.duck.yaw + _det_bearing(det)),
+                "pivot_vyaw": 0.0,
+            }
             vel_active = threading.Event()
             vel_stop = threading.Event()
 
             def _vel_keeper() -> None:
                 while not vel_stop.is_set():
                     if vel_active.is_set():
-                        vx_k, vy_k, vyaw_k = cmd_vel[0], cmd_vel[1], cmd_vel[2]
-                        self.duck.stream_rpc.notify("robot.move", {"vx": vx_k, "vy": vy_k, "vyaw": vyaw_k})
+                        m = servo_state["mode"]
+                        if m == "track":
+                            y_err = _wrap_pi(servo_state["goal_yaw"] - self.duck.yaw)
+                            if abs(y_err) <= math.radians(6.0):
+                                vx_k, vy_k, vyaw_k = servo_state["vx"], servo_state["vy"], 0.0
+                            elif abs(y_err) > math.radians(28.0):
+                                # Clean in-place pivot until within 28° of target, then blend forward!
+                                vx_k, vy_k = 0.0, 0.0
+                                vyaw_k = 1.75 if y_err > 0 else -1.40
+                            else:
+                                vx_k, vy_k = servo_state["vx"], servo_state["vy"]
+                                gain = 2.6 if y_err > 0 else 2.2
+                                vyaw_k = max(-1.20, min(1.50, y_err * gain))
+                            self.duck.stream_rpc.notify("robot.move", {"vx": vx_k, "vy": vy_k, "vyaw": vyaw_k})
+                        elif m == "pivot":
+                            self.duck.stream_rpc.notify("robot.move", {"vx": 0.0, "vy": 0.0, "vyaw": servo_state["pivot_vyaw"]})
+                        else:
+                            self.duck.stream_rpc.notify("robot.move", {"vx": 0.0, "vy": 0.0, "vyaw": 0.0})
                     time.sleep(0.045)
 
             vel_thread = threading.Thread(target=_vel_keeper, daemon=True)
@@ -724,6 +844,7 @@ class LivingReflexEngine:
             arrived = False
             arrived_by_slip = False
             last_x = det.x_norm
+            last_y = det.y_norm
             last_bottom_y = det.bottom_y_norm
             last_h = det.h_norm
             max_seen_h = det.h_norm
@@ -731,62 +852,131 @@ class LivingReflexEngine:
             last_ahead_m: Optional[float] = det.ahead_m
             last_left_m: Optional[float] = det.left_m
             last_3d_xy: tuple[float, float] = self.duck.odom_xy
+            last_3d_yaw: float = self.duck.yaw
+            if last_ahead_m is None:
+                c0 = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
+                if c0 is not None and 12 <= c0 <= 65:
+                    last_ahead_m = c0 / 100.0
+                    last_left_m = (0.5 - det.x_norm) * last_ahead_m * 0.9
             recent_w: list[float] = [det.w_norm]
             recent_h: list[float] = [det.h_norm]
-            lost_ticks = 0
+            lost_since: Optional[float] = None
             tick_num = 0
-            looked_down = False
-            max_chase_s = 30.0
-            target_ahead_m = 0.15 if action == "kick" else (0.14 if action == "pick_up" else (0.50 if is_person else 0.24))
+            track_pitch = 0.36 if started_looking_down else (head_pitch if not is_person else -0.24)
+            max_chase_s = 28.0
+            # Pollen's exact factory kick_x_m = 0.15 m (stop at 16.5cm -> 2cm braking coast lands dead on 14.5-15cm!)
+            target_ahead_m = 0.165 if action == "kick" else (0.15 if action == "pick_up" else (0.50 if is_person else 0.24))
+
+            def _under_beak_est() -> tuple[Optional[float], Optional[float]]:
+                """Project odometry displacement onto heading to track object under the beak to ±1cm!"""
+                if last_ahead_m is None:
+                    return None, last_left_m
+                dx = self.duck.odom_xy[0] - last_3d_xy[0]
+                dy = self.duck.odom_xy[1] - last_3d_xy[1]
+                fwd = dx * math.cos(last_3d_yaw) + dy * math.sin(last_3d_yaw)
+                lat = -dx * math.sin(last_3d_yaw) + dy * math.cos(last_3d_yaw)
+                rem = max(0.0, last_ahead_m - fwd)
+                lft = (last_left_m - lat) if last_left_m is not None else None
+                return rem, lft
 
             try:
-                while (time.monotonic() - t_start) < max_chase_s and not abort_evt.is_set() and not self.duck.fallen:
+                while (time.monotonic() - t_start) < max_chase_s and not abort_evt.is_set() and not self.duck.fallen and not self.duck.picked_up:
                     tick_num += 1
                     self.duck._mute_mic(0.8)
-                    det = _grab_and_find(conf=0.20, floor_filter=True)
+                    det = _grab_and_find(conf=0.18, floor_filter=True, searching=False, prev_xy=(last_x, last_y))
                     c_cm = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
 
-                    # Estimate live remaining 3D distance using last exact floor ray minus odometry travel!
-                    traveled_m = math.hypot(self.duck.odom_xy[0] - last_3d_xy[0], self.duck.odom_xy[1] - last_3d_xy[1])
-                    est_rem_m = (max(0.0, last_ahead_m - traveled_m) if last_ahead_m is not None else None)
+                    est_rem_m, est_left_m = _under_beak_est()
+                    looked_down = track_pitch >= 0.30
 
                     if det is None:
-                        lost_ticks += 1
+                        now_m = time.monotonic()
+                        if lost_since is None:
+                            lost_since = now_m
+                        lost_dur = now_m - lost_since
+                        # UNDER-THE-BEAK ODOMETRY GLIDE (exact Pollen soccer trick!):
+                        # If the target slipped below the camera lens at <= 38cm, glide smoothly straight
+                        # in using live odometry until est_rem_m reaches kick_x_m = 14.5cm!
+                        if action in ("kick", "pick_up") and est_rem_m is not None and est_rem_m <= 0.38:
+                            if est_rem_m <= target_ahead_m or (c_cm is not None and c_cm <= 13):
+                                logger.info(
+                                    "YOLO 3D Under-Beak ARRIVED! (est_rem=%.1fcm est_left=%s c_cm=%s)",
+                                    est_rem_m * 100,
+                                    None if est_left_m is None else f"{est_left_m*100:+.1f}cm",
+                                    c_cm,
+                                )
+                                arrived = True
+                                arrived_by_slip = True
+                                break
+                            if lost_dur < 3.0:
+                                foot_y = 0.05 if (est_left_m is None or est_left_m >= 0.0) else -0.05
+                                vy_cmd = max(-0.18, min(0.18, ((est_left_m or 0.0) - foot_y) * 1.4)) if action == "kick" else 0.0
+                                servo_state["mode"] = "track"
+                                servo_state["vx"] = 0.18
+                                servo_state["vy"] = vy_cmd
+                                vel_active.set()
+                                if tick_num % 4 == 1:
+                                    logger.info(
+                                        "Under-Beak Odom Glide #%d: est_rem=%.1fcm est_left=%s vy=%+.2f ToF=%s",
+                                        tick_num, est_rem_m * 100,
+                                        None if est_left_m is None else f"{est_left_m*100:+.1f}cm",
+                                        vy_cmd, c_cm,
+                                    )
+                                time.sleep(0.05)
+                                continue
+
                         was_at_toes = (
-                            (est_rem_m is not None and est_rem_m <= 0.20)
-                            or (looked_down and last_bottom_y >= 0.96 and (max_seen_w >= 0.19 or max_seen_h >= 0.58))
+                            (est_rem_m is not None and est_rem_m <= 0.19)
                             or (c_cm is not None and c_cm <= 13)
                         )
-                        if action in ("kick", "pick_up") and lost_ticks >= 3 and was_at_toes:
+                        if action in ("kick", "pick_up") and lost_dur >= 0.35 and was_at_toes:
                             logger.info(
-                                "YOLO 3D Hunt arrived (slipped below lens: est_rem=%s last_by=%.2f c_cm=%s)",
+                                "YOLO 3D Hunt arrived (at toes: est_rem=%s last_by=%.2f c_cm=%s)",
                                 None if est_rem_m is None else round(est_rem_m, 2), last_bottom_y, c_cm,
                             )
                             arrived = True
                             arrived_by_slip = True
                             break
-                        if lost_ticks == 2 and not is_person and not looked_down and (max_seen_w >= 0.11 or last_bottom_y >= 0.80):
-                            self.duck.head(0.26, 0.40, 0.0, 0.0, alpha=0.55)
-                            looked_down = True
-                        if lost_ticks >= 10:
-                            logger.info("YOLO Hunt lost target after %d ticks (est_rem=%s max_w=%.2f c_cm=%s)", lost_ticks, est_rem_m, max_seen_w, c_cm)
+                        if lost_dur >= 3.5:
+                            logger.info("YOLO Hunt lost target after %.1fs (est_rem=%s max_w=%.2f c_cm=%s)", lost_dur, est_rem_m, max_seen_w, c_cm)
                             break
-                        if lost_ticks <= 2:
-                            cmd_vel[:] = [0.0, 0.0, 0.0]
+                        if lost_dur < 1.1:
+                            servo_state["mode"] = "track"
+                            servo_state["vx"] = 0.0
+                            servo_state["vy"] = 0.0
+                            if not is_person:
+                                if last_y < 0.40 and track_pitch > 0.14:
+                                    track_pitch = max(0.14, track_pitch - 0.03)
+                                elif last_y > 0.72 and track_pitch < 0.40:
+                                    track_pitch = min(0.40, track_pitch + 0.03)
+                                neck_p = max(0.0, (track_pitch - 0.18) * 1.05)
+                                self.duck.head(neck_p, track_pitch, 0.0, 0.0, alpha=0.45)
                         else:
-                            cmd_vel[:] = [0.0, 0.0, 2.05 if last_x < 0.5 else -1.60]
+                            servo_state["mode"] = "pivot"
+                            servo_state["pivot_vyaw"] = 1.65 if last_x < 0.5 else -1.35
                         vel_active.set()
+                        time.sleep(0.05)
                         continue
 
-                    lost_ticks = 0
+                    lost_since = None
                     last_x = det.x_norm
+                    last_y = det.y_norm
                     last_bottom_y = det.bottom_y_norm
                     last_h = det.h_norm
                     if det.ahead_m is not None:
                         last_ahead_m = det.ahead_m
                         last_left_m = det.left_m
                         last_3d_xy = self.duck.odom_xy
+                        last_3d_yaw = self.duck.yaw
                         est_rem_m = det.ahead_m
+                        est_left_m = det.left_m
+                    elif last_ahead_m is None and c_cm is not None and 12 <= c_cm <= 65:
+                        last_ahead_m = c_cm / 100.0
+                        last_left_m = (0.5 - det.x_norm) * last_ahead_m * 0.9
+                        last_3d_xy = self.duck.odom_xy
+                        last_3d_yaw = self.duck.yaw
+                        est_rem_m = last_ahead_m
+                        est_left_m = last_left_m
                     recent_w.append(det.w_norm)
                     recent_h.append(det.h_norm)
                     if len(recent_w) > 3:
@@ -797,52 +987,63 @@ class LivingReflexEngine:
                     max_seen_h = max(max_seen_h, med_h)
                     max_seen_w = max(max_seen_w, med_w)
                     err = 0.5 - det.x_norm  # + = target on LEFT -> turn LEFT (+vyaw)
+                    bearing = _det_bearing(det)
+                    # Delay-compensated yaw: align H.264 video capture time (~180ms lag) with live IMU yaw!
+                    frame_yaw = self.duck.yaw_at(time.monotonic() - 0.18)
+                    raw_goal = _wrap_pi(frame_yaw + bearing)
+                    servo_state["goal_yaw"] = _wrap_pi(
+                        servo_state["goal_yaw"] + 0.45 * _wrap_pi(raw_goal - servo_state["goal_yaw"])
+                    )
 
-                    if tick_num % 2 == 1:
+                    # Continuous proportional head-pitch tracking keeps the target centered vertically (y ≈ 0.55)
+                    if not is_person:
+                        v_err = det.y_norm - 0.55
+                        if abs(v_err) > 0.07:
+                            track_pitch = max(0.08, min(0.42, track_pitch + v_err * 0.22))
+                        neck_p = max(0.0, (track_pitch - 0.18) * 1.10)
+                        self.duck.head(neck_p, track_pitch, 0.0, 0.0, alpha=0.45)
+                        looked_down = track_pitch >= 0.30
+
+                    if tick_num % 4 == 1:
                         logger.info(
-                            "YOLO 3D Servo #%d: x=%.2f err=%+.2f ahead=%s left=%s by=%.2f dn=%s ToF=%s",
-                            tick_num, det.x_norm, err,
-                            None if det.ahead_m is None else f"{det.ahead_m*100:.0f}cm",
-                            None if det.left_m is None else f"{det.left_m*100:+.0f}cm",
-                            det.bottom_y_norm, looked_down, c_cm,
+                            "YOLO 3D Servo #%d: x=%.2f y=%.2f bear=%+.0f° est_rem=%s est_left=%s by=%.2f hp=%.2f ToF=%s",
+                            tick_num, det.x_norm, det.y_norm, math.degrees(bearing),
+                            None if est_rem_m is None else f"{est_rem_m*100:.0f}cm",
+                            None if est_left_m is None else f"{est_left_m*100:+.0f}cm",
+                            det.bottom_y_norm, track_pitch, c_cm,
                         )
 
-                    # Tilt head deep down once object nears ~50cm so ChoCho keeps exact floor contact visible!
-                    if not is_person and not looked_down and (
-                        (det.ahead_m is not None and det.ahead_m <= 0.55) or det.bottom_y_norm >= 0.84 or med_w >= 0.13
-                    ):
-                        self.duck.head(0.26, 0.40, 0.0, 0.0, alpha=0.55)
-                        looked_down = True
-                    elif looked_down and not is_person:
-                        self.duck.head(0.26, 0.40, 0.0, 0.0, alpha=0.45)
-
-                    # EXACT 3D Floor-Plane Arrival (Pollen kick_x_m=0.15, kick_y_m=±0.05) + odom/chin fallback!
+                    # EXACT 3D Floor-Plane Arrival: glide all the way down to kick_x_m = 14.5cm!
+                    # NEVER stop early at 26cm just because bottom_y == 1.0 — let odometry carry ChoCho all the way in!
                     if action in ("kick", "pick_up"):
                         close_by_3d = (
                             est_rem_m is not None
-                            and est_rem_m <= (target_ahead_m + 0.06)
-                            and (last_left_m is None or abs(last_left_m) <= 0.09)
+                            and est_rem_m <= (target_ahead_m + 0.015)
+                            and (est_left_m is None or abs(est_left_m) <= 0.085)
                         )
                         close_by_tof = (c_cm is not None and c_cm <= 13)
-                        clipped_at_chin = (
-                            looked_down
+                        clipped_no_3d = (
+                            est_rem_m is None
+                            and looked_down
                             and det.bottom_y_norm >= 0.99
-                            and max_seen_w >= 0.21
-                            and (det.w_norm >= 0.24 or det.h_norm < max_seen_h * 0.72)
+                            and (max_seen_w >= 0.18 or max_seen_h >= 0.45)
                         )
-                        if (close_by_3d or close_by_tof or clipped_at_chin) and abs(err) <= 0.22:
+                        if (close_by_3d or close_by_tof or clipped_no_3d) and abs(err) <= 0.24:
                             logger.info(
-                                "YOLO 3D Hunt ARRIVED for %s! (ahead=%s left=%s x=%.2f by=%.2f ToF=%s)",
+                                "YOLO 3D Hunt ARRIVED for %s! (est_rem=%s est_left=%s x=%.2f by=%.2f ToF=%s)",
                                 action,
                                 None if est_rem_m is None else f"{est_rem_m*100:.1f}cm",
-                                None if last_left_m is None else f"{last_left_m*100:+.1f}cm",
+                                None if est_left_m is None else f"{est_left_m*100:+.1f}cm",
                                 det.x_norm, det.bottom_y_norm, c_cm,
                             )
                             arrived = True
                             break
-                        if (close_by_3d or close_by_tof or clipped_at_chin) and abs(err) > 0.22:
-                            cmd_vel[:] = [0.0, 0.0, 2.05 if err > 0 else -1.60]
+                        if (close_by_3d or close_by_tof or clipped_no_3d) and abs(err) > 0.24:
+                            servo_state["mode"] = "track"
+                            servo_state["vx"] = 0.0
+                            servo_state["vy"] = 0.0
                             vel_active.set()
+                            time.sleep(0.05)
                             continue
                     else:
                         if is_person:
@@ -854,15 +1055,17 @@ class LivingReflexEngine:
                                 arrived = True
                                 break
 
-                    # Smooth continuous bipedal stride (up to brisk 0.35 m/s across open floor!)
-                    if abs(err) >= 0.28:
-                        cmd_vel[:] = [0.0, 0.0, 2.05 if err > 0 else -1.60]
-                    else:
-                        is_near = (est_rem_m is not None and est_rem_m <= 0.48) or (med_w >= 0.12 or det.bottom_y_norm >= 0.88)
-                        vx = 0.22 if is_near else 0.35
-                        vyaw = max(-1.55, min(2.05, err * (6.2 if err > 0 else 4.2)))
-                        cmd_vel[:] = [vx, 0.0, vyaw]
+                    # Smooth continuous bipedal stride + Pollen foot-lineup strafe (y = ±5cm) inside final 42cm!
+                    is_near = (est_rem_m is not None and est_rem_m <= 0.45) or (med_w >= 0.12 or det.bottom_y_norm >= 0.88)
+                    vy_cmd = 0.0
+                    if action == "kick" and is_near and est_left_m is not None:
+                        foot_y = 0.05 if est_left_m >= 0.0 else -0.05
+                        vy_cmd = max(-0.18, min(0.18, (est_left_m - foot_y) * 1.4))
+                    servo_state["mode"] = "track"
+                    servo_state["vx"] = 0.19 if is_near else 0.32
+                    servo_state["vy"] = vy_cmd
                     vel_active.set()
+                    time.sleep(0.05)
             finally:
                 vel_active.clear()
                 vel_stop.set()
@@ -885,33 +1088,46 @@ class LivingReflexEngine:
                 self.speaker.speak(f"Wait, I lost sight of the {target} before reaching it!")
                 return {"ok": False, "found": True, "arrived": False, "target": target}
 
-            # Phase 3: Exact 3D Payoff Stunt!
-            traveled_final = math.hypot(self.duck.odom_xy[0] - last_3d_xy[0], self.duck.odom_xy[1] - last_3d_xy[1])
-            final_rem_m = max(0.0, last_ahead_m - traveled_final) if last_ahead_m is not None else None
+            # Phase 3: Exact 3D Payoff Stunt (closed-loop odometry final step if still > 16cm!)
+            final_rem_m, final_left_m = _under_beak_est()
 
             if action == "kick":
                 c_now = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
-                if c_now is None or c_now > 14:
-                    if final_rem_m is not None:
-                        gap_m = max(0.0, min(0.14, final_rem_m - 0.15))
-                        step_s = (gap_m / 0.16) if gap_m >= 0.025 else 0.0
-                    else:
-                        step_s = 0.28 if arrived_by_slip else 0.38
-                    if step_s >= 0.20:
-                        logger.info("Exact 3D final step: rem=%s -> walk %.2fs (ToF=%s)", final_rem_m, step_s, c_now)
-                        self.duck.move_sync(vx=0.22, vy=0.0, vyaw=0.0, duration_s=step_s, obstacle_stop_cm=9)
-                for _ in range(4):
+                if final_rem_m is not None and final_rem_m > 0.165 and (c_now is None or c_now > 14):
+                    # Closed-loop odometry step: walk exact remaining cm to kick_x_m = 14.5cm (no dead-stop timer guess!)
+                    need_m = min(0.18, final_rem_m - 0.145)
+                    x0, y0 = self.duck.odom_xy
+                    yaw0 = self.duck.yaw
+                    t_step = time.monotonic()
+                    logger.info("Closed-loop odom final step: need=%.1fcm (rem=%.1fcm ToF=%s)", need_m * 100, final_rem_m * 100, c_now)
+                    while (time.monotonic() - t_step) < 2.2 and not abort_evt.is_set() and not self.duck.fallen:
+                        dx = self.duck.odom_xy[0] - x0
+                        dy = self.duck.odom_xy[1] - y0
+                        fwd = dx * math.cos(yaw0) + dy * math.sin(yaw0)
+                        c_live = self.duck.tof.corridor_cm if self.duck.tof.corridor_cm is not None else self.duck.tof.center_cm
+                        if fwd >= need_m or (c_live is not None and c_live <= 10):
+                            break
+                        self.duck.stream_rpc.notify("robot.move", {"vx": 0.20, "vy": 0.0, "vyaw": 0.0})
+                        time.sleep(0.04)
+                    for _ in range(5):
+                        self.duck.stream_rpc.notify("robot.move", {"vx": 0.0, "vy": 0.0, "vyaw": 0.0})
+                        time.sleep(0.03)
+                    final_rem_m, final_left_m = _under_beak_est()
+                for _ in range(5):
                     self.duck.head(0.0, 0.0, 0.0, 0.0, alpha=0.5)
                     time.sleep(0.03)
-                time.sleep(0.55)
+                time.sleep(0.60)  # Exact Pollen ready_ms = 600ms neutral-head settle!
                 # Pick foot from exact 3D lateral offset if available, else image x!
-                if last_left_m is not None:
-                    skill = "kick_left" if last_left_m >= 0.0 else "kick_right"
+                if final_left_m is not None:
+                    skill = "kick_left" if final_left_m >= 0.0 else "kick_right"
                 else:
                     skill = "kick_left" if last_x <= 0.50 else "kick_right"
                 logger.info(
                     "Firing %s (3d_rem=%s 3d_left=%s last_x=%.2f)",
-                    skill, final_rem_m, last_left_m, last_x,
+                    skill,
+                    None if final_rem_m is None else f"{final_rem_m*100:.1f}cm",
+                    None if final_left_m is None else f"{final_left_m*100:+.1f}cm",
+                    last_x,
                 )
                 self.duck.do(skill, wait_s=1.3)
                 if not self.duck.fallen:

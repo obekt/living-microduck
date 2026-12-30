@@ -44,6 +44,7 @@ elif [ -n "$DUCK_IP" ]; then
             -L 127.0.0.1:19003:/run/tofd/tof.sock \
             -L 127.0.0.1:19004:/run/nfcd/nfc.sock \
             -L 127.0.0.1:19080:127.0.0.1:8080 \
+            -L 127.0.0.1:18443:127.0.0.1:8443 \
             "${DUCK_SSH_USER}@${DUCK_IP}" || true
         sleep 1
     fi
