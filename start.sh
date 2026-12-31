@@ -69,7 +69,7 @@ if ! curl -sf http://127.0.0.1:18080/health >/dev/null 2>&1; then
     "$LLAMA_SERVER" \
         -m "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" \
         --mmproj "$GEMMA_DIR/mmproj-gemma-4-E4B-it-Q8_0.gguf" \
-        --host 127.0.0.1 --port 18080 -c 8192 -ngl 99 \
+        --host 127.0.0.1 --port 18080 -c 16384 -np 2 --kv-unified -ngl 99 \
         --jinja --reasoning-budget 0 --flash-attn on \
         >"$ROOT/gemma_server.log" 2>&1 &
     for _ in $(seq 1 40); do

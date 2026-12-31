@@ -162,6 +162,7 @@ class LivingReflexEngine:
         # Feature switches (all controllable live from Studio UI)
         self.reflexes_enabled = True
         self.eye_contact_enabled = True
+        self.auto_think_enabled = True
         self.free_will_roam = False
         self.follow_mode = False
         self.phone_police_active = False
@@ -175,6 +176,17 @@ class LivingReflexEngine:
         self._last_roam_ts = 0.0
         self._phone_seen_since = 0.0
         self._last_phone_roast_ts = 0.0
+        self._rule_seen_since: dict[str, float] = {}
+        self._rule_last_fired: dict[str, float] = {}
+        self._seen_labels_last_ts: dict[str, float] = {}
+        self._new_obj_since: dict[str, float] = {}
+        self._last_auto_think_ts = 0.0
+        self._last_curiosity_ts = time.monotonic()
+        self._last_human_ts = 0.0
+        self._scene_bg: Optional[np.ndarray] = None
+        self._scene_change_since = 0.0
+        self._prev_head_vec: Optional[tuple[float, ...]] = None
+        self._prev_odom_xy: tuple[float, float] = (0.0, 0.0)
         self._last_glance_ts = 0.0
         self._idle_yaw = 0.0
         self._idle_pitch = -0.10
@@ -200,9 +212,31 @@ class LivingReflexEngine:
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        # Pre-load any persisted watch-rule target classes into YOLOWorld-s
+        if self.memory:
+            extra: list[str] = []
+            for r in self.memory.list_rules():
+                extra.extend(expand_target_aliases(str(r.get("target", ""))))
+            if extra:
+                self.tracker.ensure_classes(extra)
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def note_human_activity(self) -> None:
+        """Reset autonomous scene baseline after human dialogue so ChoCho doesn't double-react immediately."""
+        self._last_human_ts = time.monotonic()
+        self._scene_bg = None
+        self._scene_change_since = 0.0
+
+    def sync_watch_rule_classes(self) -> None:
+        if not self.memory:
+            return
+        extra: list[str] = []
+        for r in self.memory.list_rules():
+            extra.extend(expand_target_aliases(str(r.get("target", ""))))
+        if extra:
+            self.tracker.ensure_classes(extra)
 
     def stop(self) -> None:
         self.set_follow_mode(False)
@@ -381,6 +415,182 @@ class LivingReflexEngine:
         else:
             self._phone_seen_since = 0.0
 
+        # 5b. Instant Voice-Taught Watch Rules ("IF you see X -> DO Y", zero LLM polling overhead!)
+        if self.memory and self.on_trigger_brain and (now - self._last_human_ts) >= 2.5:
+            rules = self.memory.list_rules()
+            if rules:
+                for rule in rules:
+                    tgt = str(rule.get("target") or "")
+                    rxn = str(rule.get("reaction") or "approach")
+                    if not tgt:
+                        continue
+                    aliases = expand_target_aliases(tgt)
+                    matches = [d for d in dets if d.label in aliases and d.conf >= 0.28]
+                    if matches:
+                        if tgt not in self._rule_seen_since:
+                            self._rule_seen_since[tgt] = now
+                        elif (
+                            (now - self._rule_seen_since[tgt]) >= 0.55
+                            and (now - self._rule_last_fired.get(tgt, 0.0)) >= 14.0
+                        ):
+                            self._rule_last_fired[tgt] = now
+                            self._last_auto_think_ts = now
+                            self._rule_seen_since.pop(tgt, None)
+                            best = max(matches, key=lambda d: d.conf)
+                            pos_str = (
+                                f"{best.ahead_m*100:.0f}cm ahead"
+                                if best.ahead_m is not None
+                                else ("left" if best.x_norm < 0.36 else ("right" if best.x_norm > 0.64 else "center"))
+                            )
+                            if rule.get("once"):
+                                self.memory.remove_rule(tgt)
+                            self.active_behavior = f"rule:{tgt}->{rxn}"
+                            self._emit({"type": "reflex", "name": "watch_rule", "text": f"Rule triggered: {tgt} -> {rxn}!"})
+                            prompt = (
+                                f"[AUTONOMOUS WATCH RULE TRIGGERED] You just spotted '{tgt}' ({pos_str}) on camera! "
+                                f"Earlier the human taught you: IF you see '{tgt}' -> {rxn}. "
+                                f"React excitedly like Wall-E and execute that exact action RIGHT NOW!"
+                            )
+                            threading.Thread(
+                                target=self.on_trigger_brain,
+                                args=(prompt, "autonomous_rule"),
+                                daemon=True,
+                            ).start()
+                            return
+                    else:
+                        self._rule_seen_since.pop(tgt, None)
+
+        # 5c. Autonomous Proactive "Auto-Think" Mind: wakes Gemma 4 on genuinely NEW objects or scene changes!
+        if (
+            self.auto_think_enabled
+            and self.on_trigger_brain
+            and now >= self._hearing_perk_until
+            and (now - self._last_auto_think_ts) >= 11.0
+            and (now - self._last_human_ts) >= 6.0
+        ):
+            # Signal A: A newly appeared YOLO object (not seen in the last 14s, steady for >=0.75s)
+            present_now = {d.label for d in dets if d.conf >= 0.34}
+            for lbl in list(self._new_obj_since.keys()):
+                if lbl not in present_now:
+                    self._new_obj_since.pop(lbl, None)
+
+            triggered_new: Optional[Detection] = None
+            for d in dets:
+                if d.conf < 0.34:
+                    continue
+                last_seen = self._seen_labels_last_ts.get(d.label, 0.0)
+                gap_need = 22.0 if d.label == "person" else 14.0
+                if (now - last_seen) >= gap_need:
+                    if d.label not in self._new_obj_since:
+                        self._new_obj_since[d.label] = now
+                    elif (now - self._new_obj_since[d.label]) >= 0.75:
+                        triggered_new = d
+                        break
+
+            for d in dets:
+                if d.conf >= 0.30:
+                    self._seen_labels_last_ts[d.label] = now
+
+            if triggered_new is not None:
+                self._new_obj_since.pop(triggered_new.label, None)
+                self._last_auto_think_ts = now
+                self._scene_bg = None
+                pos_str = (
+                    f"{triggered_new.ahead_m*100:.0f}cm ahead"
+                    if triggered_new.ahead_m is not None
+                    else ("left" if triggered_new.x_norm < 0.36 else ("right" if triggered_new.x_norm > 0.64 else "center"))
+                )
+                self.active_behavior = f"auto_think:{triggered_new.label}"
+                self._emit({"type": "reflex", "name": "auto_think", "text": f"Noticed new {triggered_new.label} ({pos_str})"})
+                prompt = (
+                    f"[AUTONOMOUS OBSERVATION] A new '{triggered_new.label}' just appeared in front of you ({pos_str}). "
+                    f"Nobody spoke yet — you noticed it with your own eyes! "
+                    f"Check your Active Taught Rules and Saved Notes from what the human told you earlier: "
+                    f"if it matches a rule (like 'if you see X, kick it'), DO IT NOW! "
+                    f"Otherwise react naturally like a curious living pet (comment excitedly, investigate, or ask the human 'Ooh, what is that? Can I kick it?'). "
+                    f"If you already reacted to this exact object or nothing is interesting, return empty say='' and actions=[]."
+                )
+                threading.Thread(
+                    target=self.on_trigger_brain,
+                    args=(prompt, "autonomous_mind"),
+                    daemon=True,
+                ).start()
+                return
+
+            # Signal B: Visual scene-change wake-up (spots arbitrary custom objects/boxes held up in front of ChoCho!)
+            st = self.duck.latest_state or {}
+            head_raw = st.get("head")
+            head_vec = tuple(round(float(x), 3) for x in head_raw) if isinstance(head_raw, (list, tuple)) and len(head_raw) == 4 else None
+            head_steady = (
+                head_vec is not None
+                and self._prev_head_vec is not None
+                and max(abs(a - b) for a, b in zip(head_vec, self._prev_head_vec)) < 0.045
+            )
+            odom_moved = math.hypot(self.duck.odom_xy[0] - self._prev_odom_xy[0], self.duck.odom_xy[1] - self._prev_odom_xy[1])
+            self._prev_head_vec = head_vec
+            self._prev_odom_xy = self.duck.odom_xy
+
+            h_im, w_im = img_bgr.shape[:2]
+            crop = img_bgr[int(h_im * 0.22):int(h_im * 0.96), int(w_im * 0.14):int(w_im * 0.86)]
+            gray = cv2.cvtColor(cv2.resize(crop, (120, 68)), cv2.COLOR_BGR2GRAY)
+            thumb = cv2.GaussianBlur(gray, (5, 5), 0).astype(np.float32)
+
+            if not head_steady or odom_moved > 0.015 or self._scene_bg is None:
+                self._scene_bg = thumb
+                self._scene_change_since = 0.0
+            else:
+                diff = float(np.mean(np.abs(thumb - self._scene_bg)))
+                if diff >= 17.5:
+                    if self._scene_change_since == 0.0:
+                        self._scene_change_since = now
+                    elif (now - self._scene_change_since) >= 0.85:
+                        self._scene_bg = thumb
+                        self._scene_change_since = 0.0
+                        self._last_auto_think_ts = now
+                        self.active_behavior = "auto_think:scene_change"
+                        self._emit({"type": "reflex", "name": "auto_think", "text": "Something new appeared in front of me!"})
+                        prompt = (
+                            "[AUTONOMOUS OBSERVATION] Something new was just placed or shown right in front of you without anyone speaking! "
+                            "Look carefully at the camera image, check your Active Taught Rules and Saved Notes from what the human told you earlier: "
+                            "if it matches what they asked you to do when you see it, DO IT NOW! "
+                            "Otherwise react like a curious living pet — comment on what you see or ask the human ('Ooh, what is that?!', 'Is that for me?'). "
+                            "If it is just lighting/shadow or an empty unchanged room, stay completely quiet (say='', actions=[])."
+                        )
+                        threading.Thread(
+                            target=self.on_trigger_brain,
+                            args=(prompt, "autonomous_mind"),
+                            daemon=True,
+                        ).start()
+                        return
+                else:
+                    self._scene_bg = 0.90 * self._scene_bg + 0.10 * thumb
+                    self._scene_change_since = 0.0
+
+            # Signal C: Periodic Own-Brain Curiosity Pulse (every ~18s while idle so ChoCho truly thinks on its own!)
+            # Catches slow changes (e.g., object set down while head was turning) or sparks playful Wall-E curiosity!
+            if (now - self._last_curiosity_ts) >= 18.0 and (now - self._last_auto_think_ts) >= 16.0:
+                self._last_curiosity_ts = now
+                self._last_auto_think_ts = now
+                self.active_behavior = "auto_think:curiosity"
+                prompt = (
+                    "[AUTONOMOUS OWN-BRAIN CHECK] You are quietly looking around the room on your own. "
+                    "Look closely at the camera image right now and check your Active Taught Rules & Saved Notes: "
+                    "1) If you see an object matching ANY Active Taught Rule or Saved Note from the human, react and DO IT NOW! "
+                    "2) If a human is looking at you or holding something interesting, react curiously or ask them about it! "
+                    "3) If the room is just empty walls/furniture and nothing new is happening, stay SILENT (say='', actions=[]) so you don't babble to yourself!"
+                )
+                threading.Thread(
+                    target=self.on_trigger_brain,
+                    args=(prompt, "autonomous_mind"),
+                    daemon=True,
+                ).start()
+                return
+        else:
+            # Keep seen_labels fresh while busy/cooling down so existing room objects don't trigger as "new"
+            for d in dets:
+                if d.conf >= 0.30:
+                    self._seen_labels_last_ts[d.label] = now
+
         # 6. Live Eye Contact + Expressive Wall-E Idle Breathing/Glances
         # Respect explicit look commands ("look left", "look up", Click-to-Look) AND beak grip hold!
         if (
@@ -406,7 +616,7 @@ class LivingReflexEngine:
                 if (now - self._last_glance_ts) > random.uniform(2.6, 4.8):
                     self._last_glance_ts = now
                     self._idle_yaw = random.uniform(-0.48, 0.48)
-                    self._idle_pitch = random.uniform(-0.24, 0.10)
+                    self._idle_pitch = random.uniform(-0.22, 0.24)
                 breath = 0.03 * math.sin(now * 2.2)
                 idle_roll = 0.12 * math.sin(now * 0.9)
                 self._smooth_yaw = 0.82 * self._smooth_yaw + 0.18 * self._idle_yaw

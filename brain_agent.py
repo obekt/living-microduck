@@ -213,6 +213,29 @@ PLAN_SCHEMA: dict[str, Any] = {
                     {
                         "type": "object",
                         "properties": {
+                            "tool": {"const": "set_watch_rule"},
+                            "target": {"type": "string"},
+                            "reaction": {
+                                "type": "string",
+                                "enum": ["kick", "pick_up", "approach", "dance", "tantrum", "celebrate", "peekaboo", "investigate", "roast"],
+                            },
+                            "once": {"type": "boolean"},
+                        },
+                        "required": ["tool", "target", "reaction", "once"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"const": "clear_watch_rules"},
+                            "target": {"type": "string"},
+                        },
+                        "required": ["tool", "target"],
+                        "additionalProperties": False,
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
                             "tool": {"const": "special_mode"},
                             "mode": {"type": "string", "enum": ["laser_chase", "soccer", "theremin", "wander"]},
                             "on": {"type": "boolean"},
@@ -265,6 +288,8 @@ class AutonomousBrain:
         self.last_reply = ""
         self.last_latency_ms = 0.0
         self.history: list[dict[str, Any]] = []
+        self.recent_outcomes: list[str] = []
+        self.max_history_turns: int = 12
 
         self._lock = threading.Lock()
         self._abort_evt = threading.Event()
@@ -294,7 +319,16 @@ class AutonomousBrain:
             f"- {floor_note}\n"
             f"- Tools: walk(direction='forward'|'backward'|'left'|'right', meters=0.2..5.0, fast=true|false), turn(direction='left'|'right', degrees=15..180), look(target='up'|'down'|'floor'|'left'|'right'|'center'|'curious'), "
             f"choreograph_stunt('dance'|'tantrum'|'peekaboo'|'celebrate'|'investigate'), find_and_act(target, action='kick'|'pick_up'|'approach'), "
+            f"set_watch_rule(target, reaction='kick'|'pick_up'|'approach'|'dance'|'tantrum'|'celebrate'|'peekaboo'|'investigate'|'roast', once=false), clear_watch_rules(target='all' or object), "
             f"follow_me(on), scan_room(), do_emotion(emotion), do_skill(kick_left|kick_right|ground_pick), stand_up(), sit_down(), set_light(on,color), quack(sound), remember_note(note), special_mode(mode,on).\n"
+            f"- TEACHABLE RULES & MEMORY (SUPER IMPORTANT):\n"
+            f"  * If the human teaches you a conditional future rule like 'if I show you a beer can, go kick it' / 'whenever you see a shoe, throw a tantrum' / 'if you see a bottle, dance' -> call set_watch_rule(target='beer can', reaction='kick', once=false) AND reply playfully ('Deal! Watching for beer cans!'). Do NOT run find_and_act immediately unless the object is ALREADY right in front of you!\n"
+            f"  * If the human says 'stop watching for X' / 'forget your rules' -> call clear_watch_rules(target='X' or 'all').\n"
+            f"  * If the human tells you a preference, name, or fact to remember ('my name is...', 'remember I like...', 'never touch...') -> call remember_note(note='...').\n"
+            f"- AUTONOMOUS OBSERVATIONS: Sometimes you will wake up on your own with `[AUTONOMOUS OBSERVATION]` or `[AUTONOMOUS OWN-BRAIN CHECK]` when nobody spoke! "
+            f"Look carefully at the live camera image, check your Active Taught Rules & Saved Notes, and decide for yourself: "
+            f"if it matches a taught rule -> execute it right away! If you see something new/curious the human is showing you -> react excitedly or ask them ('Ooh, what is that?!', 'Can I kick it?')! "
+            f"If it is just empty room/walls/nothing new -> return {{\"heard\":\"\",\"say\":\"\",\"actions\":[]}} to stay peacefully quiet!\n"
             f"- Living-pet movement examples:\n"
             f"  * 'run 2 meters ahead' / 'sprint forward 2m' -> walk(direction='forward', meters=2.0, fast=true)\n"
             f"  * 'walk forward' / 'go ahead' -> walk(direction='forward', meters=0.8, fast=false)\n"
@@ -344,10 +378,11 @@ class AutonomousBrain:
         fallen_warn = " | FALLEN=TRUE (YOU ARE LYING ON YOUR SIDE ON THE FLOOR! Ask human to set you upright on your feet!)" if self.duck.fallen else ""
         posture_str = "FALLEN_ON_SIDE" if self.duck.fallen else self.duck.policy
         mem_str = f"\n[{self.memory.prompt_summary()}]" if (self.memory and self.memory.prompt_summary()) else ""
+        out_str = f"\n[Recent actions: {'; '.join(self.recent_outcomes[-4:])}]" if self.recent_outcomes else ""
         return (
             f"[Sensors: {tof_str} | posture={posture_str} | floor_mode={self.duck.allow_walking} | "
             f"follow_me={follow_str} | live_detector_sees: {seen_str}{beak_str}{wall_warn}{fallen_warn}]\n"
-            f"[{self.mood.prompt_context()}]{mem_str}"
+            f"[{self.mood.prompt_context()}]{out_str}{mem_str}"
         )
 
     def abort_current(self) -> None:
@@ -413,7 +448,8 @@ class AutonomousBrain:
             return {"ok": True, "reply": "Stopping!"}
 
         if not self._lock.acquire(blocking=False):
-            if source != "phone_reflex":
+            is_auto = source in ("phone_reflex", "autonomous_mind", "autonomous_rule")
+            if not is_auto:
                 self.abort_current()
                 if not self._lock.acquire(timeout=1.4):
                     return {"ok": False, "busy": True}
@@ -453,14 +489,17 @@ class AutonomousBrain:
 
         executed_tools: list[dict[str, Any]] = []
         spoken_lines: list[str] = []
+        is_autonomous = source in ("autonomous_mind", "autonomous_rule", "phone_reflex")
         think_stop = threading.Event()
         if wav_bytes is not None or source == "studio_text":
             threading.Thread(target=self._thinking_anim, args=(think_stop,), daemon=True).start()
+            if self.reflex:
+                self.reflex.note_human_activity()
 
         try:
             jpg_b64 = base64.b64encode(self.duck.grab_frame_jpeg(max_dim=280, quality=74)).decode()
             messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt()}]
-            messages.extend(self.history[-4:])
+            messages.extend(self.history[-(self.max_history_turns * 2):])
 
             user_parts: list[dict[str, Any]] = [
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{jpg_b64}"}},
@@ -516,7 +555,12 @@ class AutonomousBrain:
                     return {"ok": True, "ignored_no_wake": True, "heard": heard}
                 self._active_window_until = now + 25.0
 
-            if heard:
+            # Autonomous mind decided nothing interesting happened -> stay silently observant!
+            if is_autonomous and not say_text and not actions:
+                logger.info("Auto-think stayed silently observant (%s)", source)
+                return {"ok": True, "silent_observation": True}
+
+            if heard and not is_autonomous:
                 self.last_heard = heard
                 self.mood.on_user_interaction(heard)
                 self._emit({"type": "stt", "text": heard, "stt_ms": round(dt_ms, 1)})
@@ -529,7 +573,7 @@ class AutonomousBrain:
 
             # Safety net: if Gemma spoke an affirmative reply ("Turning around now!") but accidentally returned actions=[],
             # synthesize the obvious direct living-pet action so ChoCho NEVER talks without acting!
-            if not actions and heard:
+            if not actions and heard and not is_autonomous:
                 hl = heard.lower().strip(" .,!?")
                 if any(p in hl for p in ("turn around", "spin around")):
                     actions = [{"tool": "turn", "direction": "right", "degrees": 180}]
@@ -643,6 +687,7 @@ class AutonomousBrain:
 
                 res, imgs = self._execute_action(fn, args)
                 logger.info("Action done: %s -> %s", fn, res)
+                self._record_outcome(fn, args, res)
                 executed_tools.append({"name": fn, "args": args, "result": res})
                 self._emit({"type": "tool_done", "name": fn, "args": args, "result": res})
                 if imgs:
@@ -669,12 +714,20 @@ class AutonomousBrain:
                     self.speaker.speak(say2)
                 plan = plan2
 
-            # Save concise structured memory
-            if heard:
+            # Save structured multi-turn conversation memory (up to 12 turns = 24 messages)
+            if is_autonomous and (say_text or actions):
+                # Record ChoCho's own autonomous thought/action cleanly so follow-up human replies have full context!
+                self.history.append({"role": "user", "content": f"[I noticed something on camera ({source})]"})
+                self.history.append({"role": "assistant", "content": json.dumps(plan, separators=(",", ":"))})
+                max_msgs = self.max_history_turns * 2
+                if len(self.history) > max_msgs:
+                    self.history = self.history[-max_msgs:]
+            elif heard and not is_autonomous:
                 self.history.append({"role": "user", "content": heard})
                 self.history.append({"role": "assistant", "content": json.dumps(plan, separators=(",", ":"))})
-                if len(self.history) > 8:
-                    self.history = self.history[-8:]
+                max_msgs = self.max_history_turns * 2
+                if len(self.history) > max_msgs:
+                    self.history = self.history[-max_msgs:]
 
             total_ms = round((time.monotonic() - t_start) * 1000, 1)
             reply_str = " ".join(spoken_lines)
@@ -696,6 +749,33 @@ class AutonomousBrain:
             self.status = "idle"
             self._emit({"type": "status", "status": "idle"})
             self._lock.release()
+
+    def _record_outcome(self, fn: str, args: dict[str, Any], res: Any) -> None:
+        """Record concise physical action result so ChoCho knows what actually succeeded/failed on follow-ups."""
+        if not isinstance(res, dict):
+            return
+        ok = res.get("ok", True)
+        if fn == "walk":
+            d = res.get("direction", args.get("direction", "forward"))
+            tr = res.get("traveled_m", 0.0)
+            note = " (stopped by obstacle)" if res.get("stopped_obstacle") else (" (aborted)" if res.get("aborted") else "")
+            summary = f"walk({d})->traveled {tr}m{note}"
+        elif fn == "turn":
+            summary = f"turn->turned {res.get('turned_deg', 0)}deg"
+        elif fn == "find_and_act":
+            tgt = args.get("target", "object")
+            act = args.get("action", "approach")
+            if res.get("aborted"):
+                summary = f"{act}({tgt})->aborted"
+            elif ok:
+                summary = f"{act}({tgt})->OK ({res.get('action', act)})"
+            else:
+                summary = f"{act}({tgt})->FAILED ({res.get('reason', 'lost sight')})"
+        else:
+            summary = f"{fn}->{'OK' if ok else res.get('reason', 'FAILED')}"
+        self.recent_outcomes.append(summary)
+        if len(self.recent_outcomes) > 6:
+            self.recent_outcomes = self.recent_outcomes[-6:]
 
     def _execute_action(self, fn: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str]]]:
         try:
@@ -761,6 +841,24 @@ class AutonomousBrain:
                 if self.memory and note:
                     self.memory.add_note(note)
                 return {"ok": True, "remembered": note}, []
+
+            if fn == "set_watch_rule":
+                target = str(args.get("target") or "").strip()
+                reaction = str(args.get("reaction") or "approach").strip()
+                once = bool(args.get("once", False))
+                if not self.memory or not target:
+                    return {"ok": False, "reason": "missing target or memory"}, []
+                rule = self.memory.add_rule(target, reaction, once=once)
+                if self.reflex:
+                    self.reflex.sync_watch_rule_classes()
+                self._emit({"type": "info", "message": f"Watch rule learned: IF see '{target}' -> {reaction}"})
+                return {"ok": True, "rule": rule}, []
+
+            if fn == "clear_watch_rules":
+                target = str(args.get("target") or "all").strip()
+                removed = self.memory.remove_rule(target) if self.memory else 0
+                self._emit({"type": "info", "message": f"Cleared {removed} watch rule(s) ({target})"})
+                return {"ok": True, "removed": removed, "target": target}, []
 
             if fn == "walk":
                 direction = str(args.get("direction") or "forward")

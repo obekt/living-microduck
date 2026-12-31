@@ -413,6 +413,7 @@ class SightingsMemory:
         self._lock = threading.Lock()
         self.sightings: dict[str, dict[str, Any]] = {}
         self.notes: list[dict[str, Any]] = []
+        self.rules: list[dict[str, Any]] = []
         self._last_save = 0.0
         self._load()
 
@@ -422,6 +423,7 @@ class SightingsMemory:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 self.sightings = dict(data.get("sightings") or {})
                 self.notes = list(data.get("notes") or [])[-50:]
+                self.rules = list(data.get("rules") or [])[-20:]
         except Exception as e:
             logger.debug("SightingsMemory load skipped: %s", e)
 
@@ -433,7 +435,14 @@ class SightingsMemory:
         try:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(
-                json.dumps({"sightings": self.sightings, "notes": self.notes[-50:]}, indent=2),
+                json.dumps(
+                    {
+                        "sightings": self.sightings,
+                        "notes": self.notes[-50:],
+                        "rules": self.rules[-20:],
+                    },
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
             os.replace(tmp, self.path)
@@ -474,10 +483,42 @@ class SightingsMemory:
                 self.notes = self.notes[-50:]
             self._save(force=True)
 
+    def add_rule(self, target: str, reaction: str, once: bool = False) -> dict[str, Any]:
+        tgt = target.lower().strip()
+        rxn = reaction.lower().strip()
+        if not tgt or not rxn:
+            return {}
+        rule = {"target": tgt, "reaction": rxn, "once": bool(once), "ts": time.time()}
+        with self._lock:
+            self.rules = [r for r in self.rules if r.get("target") != tgt]
+            self.rules.append(rule)
+            if len(self.rules) > 20:
+                self.rules = self.rules[-20:]
+            self._save(force=True)
+        return rule
+
+    def remove_rule(self, target: Optional[str] = None) -> int:
+        with self._lock:
+            before = len(self.rules)
+            if not target or target.lower().strip() in ("all", "*"):
+                self.rules.clear()
+            else:
+                key = target.lower().strip()
+                self.rules = [r for r in self.rules if key not in str(r.get("target", "")).lower()]
+            removed = before - len(self.rules)
+            if removed:
+                self._save(force=True)
+            return removed
+
+    def list_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self.rules]
+
     def clear(self) -> None:
         with self._lock:
             self.sightings.clear()
             self.notes.clear()
+            self.rules.clear()
             self._save(force=True)
 
     def prompt_summary(self, max_age_s: float = 900.0) -> str:
@@ -497,15 +538,25 @@ class SightingsMemory:
                     parts.append(f"{s['label']} ({s['ahead_m']*100:.0f}cm ahead, {side}, {age_s})")
                 else:
                     parts.append(f"{s['label']} ({age_s})")
-            notes = [n["text"] for n in self.notes[-5:]]
+            notes = [n["text"] for n in self.notes[-6:]]
+            rules = [
+                f"IF see '{r['target']}' -> {r['reaction']}" + (" (once)" if r.get("once") else "")
+                for r in self.rules[-8:]
+            ]
 
         out = []
-        if parts:
-            out.append("Recent sightings: " + "; ".join(parts))
+        if rules:
+            out.append("Active taught rules: " + "; ".join(rules))
         if notes:
             out.append("Saved notes: " + " | ".join(notes))
+        if parts:
+            out.append("Recent sightings: " + "; ".join(parts))
         return " | ".join(out)
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
-            return {"sightings": dict(self.sightings), "notes": list(self.notes[-15:])}
+            return {
+                "sightings": dict(self.sightings),
+                "notes": list(self.notes[-15:]),
+                "rules": [dict(r) for r in self.rules],
+            }

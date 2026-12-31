@@ -227,9 +227,12 @@ def api_status() -> dict[str, Any]:
         "voices": VOICE_OPTIONS,
         "mood": mood.to_dict(),
         "memory_summary": memory.prompt_summary(),
+        "watch_rules": memory.list_rules(),
+        "history_turns": len(brain.history) // 2,
         "reflex_behavior": reflex.active_behavior,
         "reflexes_enabled": reflex.reflexes_enabled,
         "eye_contact_enabled": reflex.eye_contact_enabled,
+        "auto_think_enabled": reflex.auto_think_enabled,
         "free_will_roam": reflex.free_will_roam,
         "follow_mode": reflex.follow_mode,
         "hud_enabled": tracker.hud_enabled,
@@ -367,6 +370,7 @@ class SettingsReq(BaseModel):
     wake_word_only: Optional[bool] = None
     reflexes_enabled: Optional[bool] = None
     eye_contact_enabled: Optional[bool] = None
+    auto_think_enabled: Optional[bool] = None
     free_will_roam: Optional[bool] = None
     follow_mode: Optional[bool] = None
     hud_enabled: Optional[bool] = None
@@ -391,6 +395,8 @@ def api_settings(req: SettingsReq) -> dict[str, Any]:
         reflex.reflexes_enabled = req.reflexes_enabled
     if req.eye_contact_enabled is not None:
         reflex.eye_contact_enabled = req.eye_contact_enabled
+    if req.auto_think_enabled is not None:
+        reflex.auto_think_enabled = req.auto_think_enabled
     if req.free_will_roam is not None:
         reflex.free_will_roam = req.free_will_roam
     if req.follow_mode is not None:
@@ -410,11 +416,22 @@ def api_settings(req: SettingsReq) -> dict[str, Any]:
 @app.post("/api/memory/clear")
 def api_clear_memory() -> dict[str, Any]:
     brain.history.clear()
+    brain.recent_outcomes.clear()
     memory.clear()
     mood.annoyance = 0.0
     mood.boredom = 10.0
-    broadcast_event({"type": "info", "message": "Memory, sightings & grudge reset!"})
+    broadcast_event({"type": "info", "message": "Memory, rules, sightings & grudge reset!"})
     return {"ok": True}
+
+
+class RuleRemoveReq(BaseModel):
+    target: str = "all"
+
+
+@app.post("/api/rules/remove")
+def api_remove_rule(req: RuleRemoveReq) -> dict[str, Any]:
+    removed = memory.remove_rule(req.target)
+    return {"ok": True, "removed": removed, "rules": memory.list_rules()}
 
 
 # ---- Direct Robot Controls ----
@@ -620,6 +637,7 @@ STUDIO_HTML = """<!doctype html>
 
       <div class="row">
         <label class="toggle"><input id="chk-walk" type="checkbox" checked onchange="updateSettings()" /> 🏃 Floor Mode</label>
+        <label class="toggle"><input id="chk-think" type="checkbox" checked onchange="updateSettings()" /> 🧠 Auto-Think Mind</label>
         <label class="toggle"><input id="chk-eye" type="checkbox" checked onchange="updateSettings()" /> 👁️ Live Eye Contact</label>
         <label class="toggle"><input id="chk-reflex" type="checkbox" checked onchange="updateSettings()" /> ⚡ Pickup/Fall/Hand Reflexes</label>
         <label class="toggle"><input id="chk-roam" type="checkbox" onchange="updateSettings()" /> 🧭 Free-Will Roam</label>
@@ -702,6 +720,7 @@ STUDIO_HTML = """<!doctype html>
       </div>
       <div id="m-event" style="margin-top:8px;font-size:12px;color:var(--muted);">Recent: woke up fresh</div>
       <div id="beak-status" style="margin-top:5px;font-size:12px;color:var(--cyan);">🤏 Beak: empty</div>
+      <div id="rules-box" style="margin-top:8px;font-size:12px;color:var(--muted);"></div>
     </div>
 
     <div class="card">
@@ -817,7 +836,18 @@ async function refreshStatus() {
     followOn = !!s.follow_mode;
     document.getElementById('btn-follow').textContent = followOn ? '🐤 Follow Me: ON' : '🐤 Follow Me: OFF';
     document.getElementById('chk-walk').checked = !!s.allow_walking;
+    document.getElementById('chk-think').checked = !!s.auto_think_enabled;
     document.getElementById('chk-eye').checked = !!s.eye_contact_enabled;
+
+    const rBox = document.getElementById('rules-box');
+    const rules = s.watch_rules || [];
+    if (rules.length) {
+      rBox.innerHTML = '<div style="margin-bottom:4px;color:var(--text);">👀 <b>Taught Rules:</b></div>' + rules.map(r =>
+        `<span class="pill" style="display:inline-flex;margin:2px 4px 2px 0;">IF ${r.target} → <b>${r.reaction}</b> <a href="#" onclick="removeRule('${r.target.replace(/'/g, '')}');return false;" style="color:var(--red);text-decoration:none;margin-left:4px;">×</a></span>`
+      ).join('');
+    } else {
+      rBox.innerHTML = '<span>👀 Taught Rules: <i>none (say "if you see a beer can, kick it")</i></span>';
+    }
     document.getElementById('chk-reflex').checked = !!s.reflexes_enabled;
     document.getElementById('chk-roam').checked = !!s.free_will_roam;
     document.getElementById('chk-wake').checked = !!s.wake_word_only;
@@ -890,6 +920,7 @@ async function toggleFollow() {
 async function updateSettings() {
   await api('/api/settings', {
     allow_walking: document.getElementById('chk-walk').checked,
+    auto_think_enabled: document.getElementById('chk-think').checked,
     eye_contact_enabled: document.getElementById('chk-eye').checked,
     reflexes_enabled: document.getElementById('chk-reflex').checked,
     free_will_roam: document.getElementById('chk-roam').checked,
@@ -919,6 +950,10 @@ async function quickCmd(txt) {
 
 async function clearMem() {
   await api('/api/memory/clear', {});
+}
+
+async function removeRule(target) {
+  await api('/api/rules/remove', { target });
 }
 
 async function duckAct(kind, value) {
