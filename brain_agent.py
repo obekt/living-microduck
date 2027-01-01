@@ -156,7 +156,7 @@ PLAN_SCHEMA: dict[str, Any] = {
                         "type": "object",
                         "properties": {
                             "tool": {"const": "do_skill"},
-                            "skill": {"type": "string", "enum": ["kick_left", "kick_right", "ground_pick"]},
+                            "skill": {"type": "string", "enum": ["kick_left", "kick_right", "ground_pick", "flamingo"]},
                         },
                         "required": ["tool", "skill"],
                         "additionalProperties": False,
@@ -251,6 +251,16 @@ PLAN_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+PLAN_SCHEMA_TEXT: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "say": {"type": "string"},
+        "actions": PLAN_SCHEMA["properties"]["actions"],
+    },
+    "required": ["say", "actions"],
+    "additionalProperties": False,
+}
+
 WAKE_PATTERNS = re.compile(r"\b(chocho|cho[\s-]*cho|jojo|chuchu|duck|ducky|hey robot|stop|freeze)\b", re.IGNORECASE)
 STOP_WORDS = {"stop", "freeze", "halt", "wait", "stop it", "chocho stop", "cancel"}
 
@@ -289,7 +299,7 @@ class AutonomousBrain:
         self.last_latency_ms = 0.0
         self.history: list[dict[str, Any]] = []
         self.recent_outcomes: list[str] = []
-        self.max_history_turns: int = 12
+        self.max_history_turns: int = 8
 
         self._lock = threading.Lock()
         self._abort_evt = threading.Event()
@@ -320,7 +330,7 @@ class AutonomousBrain:
             f"- Tools: walk(direction='forward'|'backward'|'left'|'right', meters=0.2..5.0, fast=true|false), turn(direction='left'|'right', degrees=15..180), look(target='up'|'down'|'floor'|'left'|'right'|'center'|'curious'), "
             f"choreograph_stunt('dance'|'tantrum'|'peekaboo'|'celebrate'|'investigate'), find_and_act(target, action='kick'|'pick_up'|'approach'), "
             f"set_watch_rule(target, reaction='kick'|'pick_up'|'approach'|'dance'|'tantrum'|'celebrate'|'peekaboo'|'investigate'|'roast', once=false), clear_watch_rules(target='all' or object), "
-            f"follow_me(on), scan_room(), do_emotion(emotion), do_skill(kick_left|kick_right|ground_pick), stand_up(), sit_down(), set_light(on,color), quack(sound), remember_note(note), special_mode(mode,on).\n"
+            f"follow_me(on), scan_room(), do_emotion(emotion), do_skill(kick_left|kick_right|ground_pick|flamingo), stand_up(), sit_down(), set_light(on,color), quack(sound), remember_note(note), special_mode(mode,on).\n"
             f"- TEACHABLE RULES & MEMORY (SUPER IMPORTANT):\n"
             f"  * If the human teaches you a conditional future rule like 'if I show you a beer can, go kick it' / 'whenever you see a shoe, throw a tantrum' / 'if you see a bottle, dance' -> call set_watch_rule(target='beer can', reaction='kick', once=false) AND reply playfully ('Deal! Watching for beer cans!'). Do NOT run find_and_act immediately unless the object is ALREADY right in front of you!\n"
             f"  * If the human says 'stop watching for X' / 'forget your rules' -> call clear_watch_rules(target='X' or 'all').\n"
@@ -338,6 +348,7 @@ class AutonomousBrain:
             f"  * 'turn left' / 'turn right' / 'turn around' -> turn(direction, degrees=90 or 180)\n"
             f"- Use simple clean noun targets for find_and_act (e.g. 'box', 'carton', 'beer can', 'bottle', 'ball', 'shoe', 'person'). If `live_detector_sees` lists a REAL object (NOT 'none') right in front of you and the human says 'kick this'/'kick it', use that object label; otherwise use the noun the human named! NEVER copy 'none', 'empty floor', or sensor tags into `target`!\n"
             f"- CRITICAL: For ANY request to find, search, look for, kick, or pick up an object (e.g. 'find the can', 'go find the bottle', 'where is the box?'), ALWAYS call ONE single find_and_act(target='...', action='approach'|'kick'|'pick_up') EVEN IF `live_detector_sees` is `none`! `find_and_act` automatically checks straight ahead, checks its toes, and spins 360° to search the room! NEVER just call `look(floor)` when asked to FIND something!\n"
+            f"- For 'stand on one leg' / 'balance on one foot' / 'do a flamingo' / 'flamingo' -> do_skill('flamingo')!\n"
             f"- For 'dance' -> choreograph_stunt('dance')! For 'be grumpy'/'tantrum' -> choreograph_stunt('tantrum')! For 'peekaboo'/'be shy' -> choreograph_stunt('peekaboo')! For 'celebrate' -> choreograph_stunt('celebrate')! For 'check this out'/'investigate' -> choreograph_stunt('investigate')!\n"
             f"- For 'theremin'/'sing with my hand' -> special_mode('theremin', on=true). For 'chase laser' -> special_mode('laser_chase', on=true). For 'play soccer' -> special_mode('soccer', on=true). For 'wander'/'explore' -> special_mode('wander', on=true).\n"
             f"- For 'follow me' -> follow_me(on=true). For 'stop following' -> follow_me(on=false).\n"
@@ -391,8 +402,13 @@ class AutonomousBrain:
         if self.reflex:
             self.reflex.set_follow_mode(False)
 
-    def _call_gemma_plan(self, messages: list[dict[str, Any]]) -> tuple[dict[str, Any], float]:
+    def _call_gemma_plan(
+        self,
+        messages: list[dict[str, Any]],
+        include_heard: bool = True,
+    ) -> tuple[dict[str, Any], float]:
         t0 = time.monotonic()
+        schema = PLAN_SCHEMA if include_heard else PLAN_SCHEMA_TEXT
         resp = self._http.post(
             LLM_URL,
             json={
@@ -400,11 +416,13 @@ class AutonomousBrain:
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {
                     "type": "json_schema",
-                    "json_schema": {"name": "duck_plan", "strict": True, "schema": PLAN_SCHEMA},
+                    "json_schema": {"name": "duck_plan", "strict": True, "schema": schema},
                 },
                 "messages": messages,
                 "temperature": 0.65,
-                "max_tokens": 185,
+                "max_tokens": 260,
+                "id_slot": 0,
+                "cache_prompt": True,
             },
         )
         resp.raise_for_status()
@@ -518,7 +536,7 @@ class AutonomousBrain:
                 })
 
             messages.append({"role": "user", "content": user_parts})
-            plan, dt_ms = self._call_gemma_plan(messages)
+            plan, dt_ms = self._call_gemma_plan(messages, include_heard=(wav_bytes is not None))
             think_stop.set()
 
             heard = str(plan.get("heard") or user_text or "").strip()
@@ -609,13 +627,22 @@ class AutonomousBrain:
                     actions = [{"tool": "look", "target": "floor"}]
                 elif any(p in hl for p in ("go back", "back up", "walk back", "step back")):
                     actions = [{"tool": "walk", "direction": "backward", "meters": 0.6, "fast": False}]
-                elif any(p in hl for p in ("go forward", "walk forward", "go ahead", "run forward", "just run")):
+                elif any(p in hl for p in ("go forward", "walk forward", "go ahead", "run forward", "just run")) or re.search(r"\b(?:go|walk|run|move)\s+(?:\d+(?:\.\d+)?|one|two|to|three)\s*(?:m|meter|meters|metre|metres)\b", hl):
                     is_fast = any(w in hl for w in ("run", "sprint", "fast", "zoom"))
-                    m_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:m|meter|metre)", hl)
-                    dist_m = float(m_match.group(1)) if m_match else (1.5 if is_fast else 0.8)
+                    word_nums = {"one": 1.0, "two": 2.0, "to": 2.0, "three": 3.0}
+                    m_match = re.search(r"(\d+(?:\.\d+)?|one|two|to|three)\s*(?:m|meter|meters|metre|metres)\b", hl)
+                    if m_match:
+                        tok = m_match.group(1)
+                        dist_m = word_nums.get(tok, float(tok)) if tok in word_nums else float(tok)
+                    else:
+                        dist_m = 1.5 if is_fast else 0.8
                     actions = [{"tool": "walk", "direction": "forward", "meters": dist_m, "fast": is_fast}]
+                elif hl in ("quack", "quack quack", "say quack") or "make a quack" in hl:
+                    actions = [{"tool": "quack", "sound": "chirp"}]
                 elif "dance" in hl:
                     actions = [{"tool": "choreograph_stunt", "stunt": "dance"}]
+                elif any(p in hl for p in ("flamingo", "one leg", "one foot")):
+                    actions = [{"tool": "do_skill", "skill": "flamingo"}]
                 elif "follow me" in hl:
                     actions = [{"tool": "follow_me", "on": True}]
                 elif "stop following" in hl:
@@ -719,7 +746,7 @@ class AutonomousBrain:
                     obs.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
                 obs.append({"type": "text", "text": f"{self._sensor_context()}\nBriefly tell your human what you saw (do NOT call scan_room again)."})
                 messages.append({"role": "user", "content": obs})
-                plan2, dt2 = self._call_gemma_plan(messages)
+                plan2, dt2 = self._call_gemma_plan(messages, include_heard=False)
                 say2 = str(plan2.get("say") or "").strip()
                 if say2:
                     self.last_reply = say2
@@ -728,17 +755,17 @@ class AutonomousBrain:
                     self.speaker.speak(say2)
                 plan = plan2
 
-            # Save structured multi-turn conversation memory (up to 12 turns = 24 messages)
+            # Save compact structured multi-turn conversation memory (up to 8 turns = 16 messages, never giant echoed prompts!)
+            compact_plan = {"say": say_text, "actions": actions}
             if is_autonomous and (say_text or actions):
-                # Record ChoCho's own autonomous thought/action cleanly so follow-up human replies have full context!
                 self.history.append({"role": "user", "content": f"[I noticed something on camera ({source})]"})
-                self.history.append({"role": "assistant", "content": json.dumps(plan, separators=(",", ":"))})
+                self.history.append({"role": "assistant", "content": json.dumps(compact_plan, separators=(",", ":"))})
                 max_msgs = self.max_history_turns * 2
                 if len(self.history) > max_msgs:
                     self.history = self.history[-max_msgs:]
             elif heard and not is_autonomous:
                 self.history.append({"role": "user", "content": heard})
-                self.history.append({"role": "assistant", "content": json.dumps(plan, separators=(",", ":"))})
+                self.history.append({"role": "assistant", "content": json.dumps(compact_plan, separators=(",", ":"))})
                 max_msgs = self.max_history_turns * 2
                 if len(self.history) > max_msgs:
                     self.history = self.history[-max_msgs:]
@@ -921,11 +948,13 @@ class AutonomousBrain:
                     st = self.duck.ensure_standing()
                     if not st.get("ok"):
                         return st, []
-                if skill in ("kick_left", "kick_right"):
-                    # Pollen Robotics kick_network calibration: stand still with head neutral for 650ms before kicking!
+                if skill in ("kick_left", "kick_right", "flamingo"):
+                    # Pollen Robotics skill calibration: release pose & stand still with head neutral first!
+                    self.duck.pose(z=0.0, roll=0.0, pitch=0.0, active=False)
                     self.duck.head(0.0, 0.0, 0.0, 0.0, alpha=0.5)
                     time.sleep(0.65)
-                res = self.duck.do(skill, wait_s=1.3)
+                wait_s = 7.0 if skill == "flamingo" else 1.3
+                res = self.duck.do(skill, wait_s=wait_s)
                 self.mood.on_action_success(skill)
                 return {"ok": True, "skill": skill, "robot": res}, []
 

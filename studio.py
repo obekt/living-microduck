@@ -741,6 +741,7 @@ STUDIO_HTML = """<!doctype html>
         <button onclick="duckAct('skill', 'kick_left')">🦵 Kick L</button>
         <button onclick="duckAct('skill', 'kick_right')">🦵 Kick R</button>
         <button onclick="duckAct('skill', 'ground_pick')">🤏 Beak Pick</button>
+        <button onclick="duckAct('skill', 'flamingo')">🦩 Flamingo</button>
         <button onclick="duckAct('turn', 180)">🔄 Turn 180°</button>
         <button onclick="duckAct('light', {on:true,color:'red'})">🔴</button>
         <button onclick="duckAct('light', {on:true,color:'green'})">🟢</button>

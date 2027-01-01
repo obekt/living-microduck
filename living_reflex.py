@@ -903,6 +903,8 @@ class LivingReflexEngine:
                     }],
                     "temperature": 0.0,
                     "max_tokens": 50,
+                    "id_slot": 1,
+                    "cache_prompt": True,
                 },
             )
             r.raise_for_status()
@@ -1433,12 +1435,16 @@ class LivingReflexEngine:
                     last_bottom_y = det.bottom_y_norm
                     last_h = det.h_norm
                     if det.ahead_m is not None:
-                        last_ahead_m = det.ahead_m
-                        last_left_m = det.left_m
-                        last_3d_xy = self.duck.odom_xy
-                        last_3d_yaw = self.duck.yaw
-                        est_rem_m = det.ahead_m
-                        est_left_m = det.left_m
+                        # Under-22cm jump guard: once right at the target's toes, ignore sudden >+12cm background flickers!
+                        if est_rem_m is not None and est_rem_m <= 0.22 and det.ahead_m > (est_rem_m + 0.12):
+                            logger.debug("Ignored stray close-in distance jump %.2fm -> %.2fm", est_rem_m, det.ahead_m)
+                        else:
+                            last_ahead_m = det.ahead_m
+                            last_left_m = det.left_m
+                            last_3d_xy = self.duck.odom_xy
+                            last_3d_yaw = self.duck.yaw
+                            est_rem_m = det.ahead_m
+                            est_left_m = det.left_m
                     elif last_ahead_m is None and c_cm is not None and 12 <= c_cm <= 65:
                         last_ahead_m = c_cm / 100.0
                         last_left_m = (0.5 - det.x_norm) * last_ahead_m * 0.9

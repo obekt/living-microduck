@@ -58,6 +58,7 @@ SKILLS = [
     "kick_left",
     "kick_right",
     "sit_toggle",
+    "flamingo",
 ]
 
 SOUNDS = [
