@@ -224,8 +224,11 @@ class LivingReflexEngine:
         self._thread.start()
 
     def note_human_activity(self) -> None:
-        """Reset autonomous scene baseline after human dialogue so ChoCho doesn't double-react immediately."""
-        self._last_human_ts = time.monotonic()
+        """Reset autonomous timers & scene baseline after human dialogue/actions so ChoCho doesn't jump in 3s later."""
+        now = time.monotonic()
+        self._last_human_ts = now
+        self._last_auto_think_ts = now
+        self._last_curiosity_ts = now
         self._scene_bg = None
         self._scene_change_since = 0.0
 
@@ -540,13 +543,13 @@ class LivingReflexEngine:
                 self._scene_change_since = 0.0
             else:
                 diff = float(np.mean(np.abs(thumb - self._scene_bg)))
-                if diff >= 17.5:
+                if diff >= 24.0:
                     if self._scene_change_since == 0.0:
                         self._scene_change_since = now
-                    elif (now - self._scene_change_since) >= 0.85:
+                    elif (now - self._scene_change_since) >= 1.0:
                         self._scene_bg = thumb
                         self._scene_change_since = 0.0
-                        self._last_auto_think_ts = now
+                        self._last_auto_think_ts = now + 10.0  # 22s total cooldown between scene-change remarks
                         self.active_behavior = "auto_think:scene_change"
                         self._emit({"type": "reflex", "name": "auto_think", "text": "Something new appeared in front of me!"})
                         prompt = (
@@ -566,9 +569,8 @@ class LivingReflexEngine:
                     self._scene_bg = 0.90 * self._scene_bg + 0.10 * thumb
                     self._scene_change_since = 0.0
 
-            # Signal C: Periodic Own-Brain Curiosity Pulse (every ~18s while idle so ChoCho truly thinks on its own!)
-            # Catches slow changes (e.g., object set down while head was turning) or sparks playful Wall-E curiosity!
-            if (now - self._last_curiosity_ts) >= 18.0 and (now - self._last_auto_think_ts) >= 16.0:
+            # Signal C: Periodic Own-Brain Curiosity Pulse (every ~35s while idle so ChoCho stays alive without nagging!)
+            if (now - self._last_curiosity_ts) >= 35.0 and (now - self._last_auto_think_ts) >= 25.0:
                 self._last_curiosity_ts = now
                 self._last_auto_think_ts = now
                 self.active_behavior = "auto_think:curiosity"
@@ -576,8 +578,8 @@ class LivingReflexEngine:
                     "[AUTONOMOUS OWN-BRAIN CHECK] You are quietly looking around the room on your own. "
                     "Look closely at the camera image right now and check your Active Taught Rules & Saved Notes: "
                     "1) If you see an object matching ANY Active Taught Rule or Saved Note from the human, react and DO IT NOW! "
-                    "2) If a human is looking at you or holding something interesting, react curiously or ask them about it! "
-                    "3) If the room is just empty walls/furniture and nothing new is happening, stay SILENT (say='', actions=[]) so you don't babble to yourself!"
+                    "2) If a human is holding a BRAND NEW object right up to your face, ask curiously about it! "
+                    "3) If it is just the same room, walls, furniture, or your human just standing nearby with nothing new, stay COMPLETELY SILENT (say='', actions=[]) — do NOT repeat 'person there' or start unrequested pick_up/walks!"
                 )
                 threading.Thread(
                     target=self.on_trigger_brain,
@@ -1276,14 +1278,15 @@ class LivingReflexEngine:
                             y_err = _wrap_pi(servo_state["goal_yaw"] - self.duck.yaw)
                             if abs(y_err) <= math.radians(6.0):
                                 vx_k, vy_k, vyaw_k = servo_state["vx"], servo_state["vy"], 0.0
-                            elif abs(y_err) > math.radians(28.0):
-                                # Clean in-place pivot until within 28° of target, then blend forward!
+                            elif abs(y_err) > math.radians(24.0):
+                                # Clean in-place pivot until within 24° of target, then blend forward!
                                 vx_k, vy_k = 0.0, 0.0
-                                vyaw_k = 1.75 if y_err > 0 else -1.40
+                                vyaw_k = 1.75 if y_err > 0 else -1.45
                             else:
+                                # Keep vyaw above velstand's laminate deadband (>= 1.05 rad/s) so ChoCho never stalls in place!
                                 vx_k, vy_k = servo_state["vx"], servo_state["vy"]
-                                gain = 2.6 if y_err > 0 else 2.2
-                                vyaw_k = max(-1.20, min(1.50, y_err * gain))
+                                raw_w = y_err * (3.2 if y_err > 0 else 2.8)
+                                vyaw_k = max(1.05, min(1.55, raw_w)) if y_err > 0 else min(-0.95, max(-1.35, raw_w))
                             self.duck.stream_rpc.notify("robot.move", {"vx": vx_k, "vy": vy_k, "vyaw": vyaw_k})
                         elif m == "pivot":
                             self.duck.stream_rpc.notify("robot.move", {"vx": 0.0, "vy": 0.0, "vyaw": servo_state["pivot_vyaw"]})
@@ -1317,7 +1320,9 @@ class LivingReflexEngine:
             lost_since: Optional[float] = None
             tick_num = 0
             track_pitch = 0.36 if started_looking_down else (head_pitch if not is_person else -0.24)
-            max_chase_s = 28.0
+            max_chase_s = 16.0
+            stall_anchor_xy = self.duck.odom_xy
+            stall_anchor_ts = time.monotonic()
             # Account for front-edge vs object-center (+3cm) + laminate foot slip (+3cm) so foot swings THROUGH target!
             target_ahead_m = 0.105 if action == "kick" else (0.12 if action == "pick_up" else (0.50 if is_person else 0.24))
 
@@ -1360,11 +1365,9 @@ class LivingReflexEngine:
                         # in using live odometry until est_rem_m reaches kick_x_m = 14.5cm!
                         if action in ("kick", "pick_up") and est_rem_m is not None and est_rem_m <= 0.38:
                             foot_y = locked_foot_y if (action == "kick" and locked_foot_y is not None) else 0.0
-                            y_foot_err = ((est_left_m - foot_y) if (action == "kick" and est_left_m is not None) else 0.0)
-                            # Require BOTH forward arrival (<=16.5cm) AND foot alignment (±2.5cm of kicking foot)!
+                            # Since vy=0 on laminate, trigger arrival immediately the instant forward distance hits target_ahead_m!
                             fwd_ok = (est_rem_m <= target_ahead_m) or (c_cm is not None and c_cm <= 9)
-                            lat_ok = (abs(y_foot_err) <= 0.025) or (lost_dur >= 2.2)
-                            if fwd_ok and lat_ok:
+                            if fwd_ok:
                                 logger.info(
                                     "YOLO 3D Under-Beak ARRIVED! (est_rem=%.1fcm est_left=%s foot_y=%+.1fcm c_cm=%s)",
                                     est_rem_m * 100,
@@ -1375,23 +1378,18 @@ class LivingReflexEngine:
                                 arrived = True
                                 arrived_by_slip = True
                                 break
-                            if lost_dur < 3.4:
-                                if action == "kick" and abs(y_foot_err) > 0.015:
-                                    # Strong enough lateral strafe to actually shift 5cm onto the kicking foot!
-                                    raw_vy = y_foot_err * 3.8
-                                    vy_cmd = max(-0.22, min(0.22, raw_vy if abs(raw_vy) >= 0.14 else (0.14 if raw_vy > 0 else -0.14)))
-                                else:
-                                    vy_cmd = 0.0
+                            if lost_dur < 3.0:
+                                # Pure forward glide (zero vy strafe: sideways vy stalls forward grip on laminate!)
                                 servo_state["mode"] = "track"
-                                servo_state["vx"] = 0.0 if fwd_ok else 0.18
-                                servo_state["vy"] = vy_cmd
+                                servo_state["vx"] = 0.0 if fwd_ok else 0.24
+                                servo_state["vy"] = 0.0
                                 vel_active.set()
                                 if tick_num % 4 == 1:
                                     logger.info(
-                                        "Under-Beak Odom Glide #%d: est_rem=%.1fcm est_left=%s goal_y=%+.1fcm vx=%.2f vy=%+.2f ToF=%s",
+                                        "Under-Beak Odom Glide #%d: est_rem=%.1fcm est_left=%s goal_y=%+.1fcm vx=%.2f ToF=%s",
                                         tick_num, est_rem_m * 100,
                                         None if est_left_m is None else f"{est_left_m*100:+.1f}cm",
-                                        foot_y * 100, servo_state["vx"], vy_cmd, c_cm,
+                                        foot_y * 100, servo_state["vx"], c_cm,
                                     )
                                 time.sleep(0.05)
                                 continue
@@ -1533,17 +1531,37 @@ class LivingReflexEngine:
                                 arrived = True
                                 break
 
-                    # Smooth continuous bipedal stride + locked kicking-foot lineup strafe (y = ±5.5cm) inside final 45cm!
+                    # Progress / stall watchdog: NEVER sit frozen for 28s if already right at the object or blocked!
+                    moved_since_anchor = math.hypot(
+                        self.duck.odom_xy[0] - stall_anchor_xy[0],
+                        self.duck.odom_xy[1] - stall_anchor_xy[1],
+                    )
+                    if moved_since_anchor >= 0.025:
+                        stall_anchor_xy = self.duck.odom_xy
+                        stall_anchor_ts = time.monotonic()
+                    elif (time.monotonic() - stall_anchor_ts) >= 3.2:
+                        near_obj = (
+                            (est_rem_m is not None and est_rem_m <= 0.24)
+                            or (c_cm is not None and c_cm <= 22)
+                            or det.bottom_y_norm >= 0.98
+                        )
+                        if near_obj:
+                            logger.info(
+                                "YOLO 3D Stall-Watchdog ARRIVED at target! (est_rem=%s by=%.2f ToF=%s)",
+                                None if est_rem_m is None else f"{est_rem_m*100:.1f}cm",
+                                det.bottom_y_norm, c_cm,
+                            )
+                            arrived = True
+                            break
+                        if (time.monotonic() - stall_anchor_ts) >= 5.5:
+                            logger.info("YOLO 3D Stall-Watchdog aborting stalled chase (ToF=%s)", c_cm)
+                            break
+
+                    # Smooth continuous bipedal stride above velstand deadband (zero vy strafe on laminate!)
                     is_near = (est_rem_m is not None and est_rem_m <= 0.45) or (med_w >= 0.12 or det.bottom_y_norm >= 0.88)
-                    vy_cmd = 0.0
-                    if action == "kick" and is_near and est_left_m is not None and locked_foot_y is not None:
-                        y_foot_err = est_left_m - locked_foot_y
-                        if abs(y_foot_err) > 0.015:
-                            raw_vy = y_foot_err * 3.5
-                            vy_cmd = max(-0.22, min(0.22, raw_vy if abs(raw_vy) >= 0.14 else (0.14 if raw_vy > 0 else -0.14)))
                     servo_state["mode"] = "track"
-                    servo_state["vx"] = 0.19 if is_near else 0.32
-                    servo_state["vy"] = vy_cmd
+                    servo_state["vx"] = 0.24 if is_near else 0.32
+                    servo_state["vy"] = 0.0
                     vel_active.set()
                     time.sleep(0.05)
             finally:

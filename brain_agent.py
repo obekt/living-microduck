@@ -337,7 +337,7 @@ class AutonomousBrain:
             f"  * 'look left' / 'look right' / 'look up' / 'look down' / 'look at the floor' -> look(target='left'|'right'|'up'|'down'|'floor')\n"
             f"  * 'turn left' / 'turn right' / 'turn around' -> turn(direction, degrees=90 or 180)\n"
             f"- Use simple clean noun targets for find_and_act (e.g. 'box', 'carton', 'beer can', 'bottle', 'ball', 'shoe', 'person'). If `live_detector_sees` lists a REAL object (NOT 'none') right in front of you and the human says 'kick this'/'kick it', use that object label; otherwise use the noun the human named! NEVER copy 'none', 'empty floor', or sensor tags into `target`!\n"
-            f"- CRITICAL: For ANY request to find, search, kick, or pick up an object, call ONE single find_and_act(target='...', action='approach'|'kick'|'pick_up')!\n"
+            f"- CRITICAL: For ANY request to find, search, look for, kick, or pick up an object (e.g. 'find the can', 'go find the bottle', 'where is the box?'), ALWAYS call ONE single find_and_act(target='...', action='approach'|'kick'|'pick_up') EVEN IF `live_detector_sees` is `none`! `find_and_act` automatically checks straight ahead, checks its toes, and spins 360° to search the room! NEVER just call `look(floor)` when asked to FIND something!\n"
             f"- For 'dance' -> choreograph_stunt('dance')! For 'be grumpy'/'tantrum' -> choreograph_stunt('tantrum')! For 'peekaboo'/'be shy' -> choreograph_stunt('peekaboo')! For 'celebrate' -> choreograph_stunt('celebrate')! For 'check this out'/'investigate' -> choreograph_stunt('investigate')!\n"
             f"- For 'theremin'/'sing with my hand' -> special_mode('theremin', on=true). For 'chase laser' -> special_mode('laser_chase', on=true). For 'play soccer' -> special_mode('soccer', on=true). For 'wander'/'explore' -> special_mode('wander', on=true).\n"
             f"- For 'follow me' -> follow_me(on=true). For 'stop following' -> follow_me(on=false).\n"
@@ -571,6 +571,20 @@ class AutonomousBrain:
                     self.speaker.speak("Stopping!")
                     return {"ok": True, "reply": "Stopping!", "tools": [{"name": "stop"}]}
 
+            # Safety net: if the human explicitly asked to FIND / SEARCH / KICK / PICK UP a named object,
+            # but Gemma only returned [] or [look(...)], automatically upgrade to find_and_act so ChoCho actually searches 360°!
+            if heard and not is_autonomous and not any(a.get("tool") == "find_and_act" for a in actions):
+                hl = heard.lower().strip(" .,!?")
+                only_passive = (not actions) or all(a.get("tool") in ("look", "do_emotion", "quack") for a in actions)
+                if only_passive and any(p in hl for p in ("find ", "search for ", "look for ", "go get ", "kick the ", "kick that ", "kick a ")):
+                    m_tgt = re.search(r"(?:find|search for|look for|go get|kick)\s+(?:the\s+|that\s+|a\s+|my\s+)?([a-z][a-z\s]{1,20})$", hl)
+                    tgt = (m_tgt.group(1).strip() if m_tgt else "")
+                    if tgt and tgt not in ("it", "me", "here", "there", "around"):
+                        want_act = "kick" if any(w in hl for w in ("kick", "punt", "hit")) else ("pick_up" if any(w in hl for w in ("pick up", "grab")) else "approach")
+                        actions = [{"tool": "find_and_act", "target": tgt, "action": want_act}]
+                        say_text = f"On the hunt for the {tgt}!"
+                        logger.info("Upgraded passive reply on %r -> %s", heard, actions)
+
             # Safety net: if Gemma spoke an affirmative reply ("Turning around now!") but accidentally returned actions=[],
             # synthesize the obvious direct living-pet action so ChoCho NEVER talks without acting!
             if not actions and heard and not is_autonomous:
@@ -745,6 +759,8 @@ class AutonomousBrain:
             return {"ok": False, "error": str(e)}
         finally:
             think_stop.set()
+            if self.reflex and not is_autonomous:
+                self.reflex.note_human_activity()
             self.busy = False
             self.status = "idle"
             self._emit({"type": "status", "status": "idle"})
