@@ -166,6 +166,7 @@ class LivingReflexEngine:
         self.free_will_roam = False
         self.follow_mode = False
         self.phone_police_active = False
+        self.suppress_tts = False  # Suppresses Kokoro reflex voice when MiniCPM-o native voice is active
 
         # Internal state
         self._stop = threading.Event()
@@ -639,6 +640,10 @@ class LivingReflexEngine:
             self.active_behavior = "free_will_roam"
             threading.Thread(target=self._free_will_stroll, daemon=True).start()
 
+    def _speak_reflex(self, line: str) -> None:
+        if not self.suppress_tts:
+            self.speaker.speak(line)
+
     # ---- Hardware Reflex Handlers ----
 
     def _reflex_picked_up(self) -> None:
@@ -647,7 +652,10 @@ class LivingReflexEngine:
         try:
             self.duck.flashlight(True, color="red", brightness=1.0)
             self.duck.sound("alarm")
-            self.speaker.speak(line)
+            if self.suppress_tts and self.on_trigger_brain:
+                self.on_trigger_brain("Someone just picked you up into the air! Protest playfully!", "body_sensor")
+            else:
+                self._speak_reflex(line)
         except Exception as e:
             logger.debug("picked_up reflex err: %s", e)
 
@@ -657,14 +665,17 @@ class LivingReflexEngine:
         try:
             self.duck.flashlight(False, color="red")
             self.duck.do("defiant", wait_s=1.0)
-            self.speaker.speak(line)
+            if self.suppress_tts and self.on_trigger_brain:
+                self.on_trigger_brain("You were just put back down on the floor.", "body_sensor")
+            else:
+                self._speak_reflex(line)
         except Exception as e:
             logger.debug("put_down reflex err: %s", e)
 
     def _reflex_fallen_cry(self) -> None:
         try:
             self.duck.sound("alarm")
-            self.speaker.speak("Whoa, I tipped over! Stand me back on my feet!")
+            self._speak_reflex("Whoa, I tipped over! Stand me back on my feet!")
         except Exception as e:
             logger.debug("fallen_cry err: %s", e)
 
@@ -675,7 +686,7 @@ class LivingReflexEngine:
             time.sleep(0.8)
             self.duck.flashlight(False, color="red")
             self.duck.do("defiant", wait_s=1.0)
-            self.speaker.speak(line)
+            self._speak_reflex(line)
         except Exception as e:
             logger.debug("recovered reflex err: %s", e)
 
@@ -1035,7 +1046,7 @@ class LivingReflexEngine:
         if action == "kick":
             if not arrived:
                 self.duck.do("curious", wait_s=0.8)
-                self.speaker.speak(f"I lost sight of the {target} before reaching it!")
+                self._speak_reflex(f"I lost sight of the {target} before reaching it!")
                 return {"ok": False, "found": True, "arrived": False, "target": target}
             for _ in range(5):
                 self.duck.head(0.0, 0.0, 0.0, 0.0, alpha=0.5)
@@ -1075,7 +1086,7 @@ class LivingReflexEngine:
             st = self.duck.ensure_standing()
             if not st.get("ok"):
                 if st.get("fallen"):
-                    self.speaker.speak("I am on my side right now! Set me on my feet first!")
+                    self._speak_reflex("I am on my side right now! Set me on my feet first!")
                 return {"ok": False, "reason": st.get("reason", "Could not stand up")}
 
         aliases = expand_target_aliases(target)
@@ -1357,6 +1368,33 @@ class LivingReflexEngine:
                     est_rem_m, est_left_m = _under_beak_est()
                     looked_down = track_pitch >= 0.30
 
+                    # Close-in background-jump rejection: once within 34cm (or cropped at the
+                    # bottom edge by>=0.92), a sudden jump far into the background means the real
+                    # target slipped under ChoCho's beak and YOLO latched onto background clutter.
+                    # Dropping it to `det = None` hands off cleanly to Under-Beak Odometry Glide!
+                    if det is not None and not is_person:
+                        far_jump = (
+                            est_rem_m is not None
+                            and est_rem_m <= 0.34
+                            and det.ahead_m is not None
+                            and det.ahead_m > (est_rem_m + 0.22)
+                        )
+                        upward_jump = (
+                            last_bottom_y >= 0.92
+                            and det.bottom_y_norm < 0.65
+                            and (est_rem_m is None or est_rem_m <= 0.38)
+                        )
+                        if far_jump or upward_jump:
+                            logger.info(
+                                "Rejected close-in background jump (est_rem=%s -> %.0fcm, by=%.2f -> %.2f, ToF=%s) -> Under-Beak Glide!",
+                                None if est_rem_m is None else f"{est_rem_m*100:.0f}cm",
+                                (det.ahead_m or 0.0) * 100,
+                                last_bottom_y,
+                                det.bottom_y_norm,
+                                c_cm,
+                            )
+                            det = None
+
                     if det is None:
                         now_m = time.monotonic()
                         if lost_since is None:
@@ -1589,7 +1627,7 @@ class LivingReflexEngine:
 
             if action in ("kick", "pick_up") and not arrived:
                 self.duck.do("curious", wait_s=0.8)
-                self.speaker.speak(f"Wait, I lost sight of the {target} before reaching it!")
+                self._speak_reflex(f"Wait, I lost sight of the {target} before reaching it!")
                 return {"ok": False, "found": True, "arrived": False, "target": target}
 
             # Phase 3: Exact 3D Payoff Stunt (closed-loop odometry final step if still > 16cm!)

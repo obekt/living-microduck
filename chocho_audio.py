@@ -262,17 +262,103 @@ class ChoChoSpeaker:
                 self.on_mute_mic(0.60)
             return dur_s
 
+    def play_pcm_f32(self, samples: np.ndarray, sr: int = 24000) -> float:
+        """Play raw mono float32 PCM (e.g. MiniCPM-o 5.5 native 24 kHz TTS) with beak lip-sync."""
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0 or self.output_target == "quacks_only":
+            return 0.0
+
+        with self._lock:
+            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+            if peak > 1e-4:
+                gain = min(0.92 / peak, 3.0)
+                arr = np.clip(arr * gain, -0.98, 0.98)
+
+            dur_s = len(arr) / float(sr)
+            if self.on_mute_mic:
+                self.on_mute_mic(dur_s + 0.18)
+
+            self.is_speaking = True
+            pcm16 = (arr * 32767.0).astype("<i2").tobytes()
+
+            duck_proc: Optional[subprocess.Popen] = None
+            target = _ssh_target()
+            if self.output_target in ("duck", "both") and target:
+                if ensure_ssh_master():
+                    duck_proc = subprocess.Popen(
+                        [
+                            "ssh",
+                            "-S",
+                            CTRL_SOCK,
+                            target,
+                            f"aplay -q -D default -t raw -f S16_LE -r {int(sr)} -c 1",
+                        ],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    assert duck_proc.stdin is not None
+
+                    def _feed(p=duck_proc, data=pcm16):
+                        try:
+                            p.stdin.write(data)
+                            p.stdin.close()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_feed, daemon=True).start()
+
+            if self.output_target in ("mac", "both"):
+                try:
+                    sd.play(arr, int(sr), blocking=False)
+                except Exception as e:
+                    logger.debug("Mac speaker play_pcm_f32 failed: %s", e)
+
+            step_samples = max(1, int(sr / 25))
+            start_t = time.monotonic()
+            lead = 0.08 if self.output_target in ("duck", "both") else 0.0
+            if lead:
+                time.sleep(lead)
+            for idx in range(0, len(arr), step_samples):
+                chunk = arr[idx : idx + step_samples]
+                rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+                if self.on_lip_sync:
+                    self.on_lip_sync(rms, True)
+                target_t = start_t + lead + (idx + step_samples) / float(sr)
+                sleep_s = target_t - time.monotonic()
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+
+            if duck_proc is not None:
+                try:
+                    duck_proc.wait(timeout=2.5)
+                except subprocess.TimeoutExpired:
+                    duck_proc.kill()
+
+            self.is_speaking = False
+            if self.on_speech_done:
+                self.on_speech_done()
+            if self.on_mute_mic:
+                self.on_mute_mic(0.22)
+            return dur_s
+
 
 class ChoChoMicListener:
-    """Streams ChoCho's 24-bit head mic -> Silero Neural VAD -> raw WAV clips for Gemma 4 E4B."""
+    """Streams ChoCho's 24-bit head mic -> Silero Neural VAD (Gemma 4) and/or raw 16kHz PCM stream (MiniCPM-o)."""
 
     def __init__(
         self,
         on_speech_wav: Callable[[bytes, float, float], None],
         on_state: Optional[Callable[[str], None]] = None,
+        on_raw_audio: Optional[Callable[[np.ndarray, float, float, bool], None]] = None,
     ):
         self.on_speech_wav = on_speech_wav
         self.on_state = on_state
+        # Continuous 32 ms (512-sample @ 16 kHz) boosted float32 PCM hook for full-duplex streaming:
+        # args = (boosted_f32_512, raw_rms, vad_prob, is_muted)
+        self.on_raw_audio = on_raw_audio
+        # When True, raw 16 kHz audio still streams to `on_raw_audio`, while VAD clip dispatch is paused
+        self.duplex_passthrough = False
         self.sample_rate = 16000
         # Silero VAD requires exact 512-sample chunks at 16 kHz (= 32 ms)
         self.frame_samples = 512
@@ -395,6 +481,14 @@ class ChoChoMicListener:
                         pre_roll.clear()
                         self.live_vad_prob = 0.0
                         self._set_state("muted")
+                        if self.on_raw_audio:
+                            try:
+                                # Pass boosted samples + muted=True so duplex can zero echo OR detect loud shout barge-in
+                                preamp = 45.0 * self.sensitivity
+                                boosted = np.clip(samples * preamp, -1.0, 1.0).astype(np.float32)
+                                self.on_raw_audio(boosted, rms, 0.0, True)
+                            except Exception:
+                                pass
                         continue
 
                     # Track quiet floor & apply clean 24-bit AGC pre-amp (~40x) so Silero sees normal speech loudness
@@ -404,9 +498,19 @@ class ChoChoMicListener:
 
                     # Pre-amp gain scales quiet 24-bit facemic (~0.001..0.01) into Silero's ideal ~0.05..0.5 range
                     preamp = 45.0 * self.sensitivity
-                    boosted = np.clip(samples * preamp, -1.0, 1.0)
+                    boosted = np.clip(samples * preamp, -1.0, 1.0).astype(np.float32)
                     prob = float(self._vad(torch.from_numpy(boosted), self.sample_rate).item())
                     self.live_vad_prob = prob
+
+                    if self.on_raw_audio:
+                        try:
+                            self.on_raw_audio(boosted, rms, prob, False)
+                        except Exception:
+                            pass
+
+                    if self.duplex_passthrough:
+                        self._set_state("hearing" if prob >= self.vad_threshold else "listening")
+                        continue
 
                     # Require BOTH neural Silero speech probability AND energy above floor!
                     min_rms = max(0.00040 / self.sensitivity, self.noise_floor * 2.0)

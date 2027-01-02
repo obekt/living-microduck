@@ -11,15 +11,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Optional
 
 import cv2
 import httpx
 import numpy as np
 import uvicorn
+from dotenv import dotenv_values
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
@@ -29,6 +32,7 @@ from chocho import COLORS, EMOTIONS, SKILLS, SOUNDS, ChoCho
 from chocho_audio import VOICE_OPTIONS, ChoChoMicListener, ChoChoSpeaker
 from geometry3d import SightingsMemory
 from living_reflex import LivingReflexEngine, MoodState
+from omni_brain import DEFAULT_OMNI_URL, MiniCpmOmniBrain
 from vision_tracker import VisionTracker
 
 logging.basicConfig(
@@ -86,14 +90,26 @@ speaker = ChoChoSpeaker(
 )
 
 brain: Optional[AutonomousBrain] = None
+omni_brain: Optional[MiniCpmOmniBrain] = None
+
+_env_vals = dotenv_values(Path(__file__).resolve().parent / ".env")
+active_brain: str = (os.environ.get("CHOCHO_BRAIN") or _env_vals.get("CHOCHO_BRAIN") or "gemma4").strip().lower()
+if active_brain not in ("gemma4", "minicpm_omni"):
+    active_brain = "gemma4"
+_default_omni_url = (os.environ.get("MINICPM_OMNI_URL") or _env_vals.get("MINICPM_OMNI_URL") or DEFAULT_OMNI_URL).strip()
+_default_omni_voice = (os.environ.get("MINICPM_VOICE_MODE") or _env_vals.get("MINICPM_VOICE_MODE") or "native").strip().lower()
 
 
 def _is_brain_busy() -> bool:
+    if active_brain == "minicpm_omni" and omni_brain is not None:
+        return bool(omni_brain.busy)
     return bool(brain and brain.busy)
 
 
 def _trigger_brain(text: str, source: str) -> None:
-    if brain is not None:
+    if active_brain == "minicpm_omni" and omni_brain is not None:
+        omni_brain.inject_event(text, source=source)
+    elif brain is not None:
         brain.handle_user_input(text, source=source)
 
 
@@ -118,8 +134,77 @@ brain = AutonomousBrain(
     on_event=broadcast_event,
 )
 
+omni_brain = MiniCpmOmniBrain(
+    duck=duck,
+    speaker=speaker,
+    tracker=tracker,
+    mood=mood,
+    reflex=reflex,
+    memory=memory,
+    executor=brain,
+    server_url=_default_omni_url,
+    voice_mode=_default_omni_voice,
+    on_event=broadcast_event,
+)
+
+
+def switch_brain(
+    backend: str,
+    server_url: Optional[str] = None,
+    voice_mode: Optional[str] = None,
+) -> dict[str, Any]:
+    """Live-switch between local Gemma 4 E4B and remote MiniCPM-o 5.5 Full-Duplex."""
+    global active_brain
+    target = backend.strip().lower()
+    if target not in ("gemma4", "minicpm_omni"):
+        return {"ok": False, "error": f"Unknown brain backend: {backend}"}
+
+    assert brain is not None and omni_brain is not None and mic is not None
+    need_reconnect = False
+    if server_url is not None and server_url.strip() and server_url.strip() != omni_brain.server_url:
+        omni_brain.server_url = server_url.strip()
+        need_reconnect = True
+    if voice_mode is not None and voice_mode.strip().lower() in ("native", "kokoro"):
+        vm = voice_mode.strip().lower()
+        if vm != omni_brain.voice_mode:
+            omni_brain.voice_mode = vm
+            need_reconnect = True
+
+    omni_brain.preset = brain.preset
+    omni_brain.custom_prompt = brain.custom_prompt
+
+    if target == "minicpm_omni":
+        active_brain = "minicpm_omni"
+        brain.abort_current()
+        mic.duplex_passthrough = True
+        # MiniCPM-o 5.5 already watches 1 FPS continuously; disable redundant Gemma Auto-Think ticks
+        reflex.auto_think_enabled = False
+        # Keep ONE single voice: suppress Kokoro reflex speech whenever MiniCPM-o native voice is active
+        reflex.suppress_tts = omni_brain.voice_mode == "native"
+        if not omni_brain.running:
+            omni_brain.start()
+        elif need_reconnect:
+            omni_brain.reconnect()
+        broadcast_event({"type": "info", "message": f"⚡ Active brain switched → MiniCPM-o 5.5 Full-Duplex ({omni_brain.server_url}, voice={omni_brain.voice_mode})"})
+    else:
+        active_brain = "gemma4"
+        omni_brain.stop()
+        mic.duplex_passthrough = False
+        reflex.suppress_tts = False
+        broadcast_event({"type": "info", "message": "🧠 Active brain switched → Gemma 4 E4B (Local Audio+Vision)"})
+
+    return {
+        "ok": True,
+        "active_brain": active_brain,
+        "omni_url": omni_brain.server_url,
+        "omni_voice_mode": omni_brain.voice_mode,
+        "omni_running": omni_brain.running,
+    }
+
 
 def on_speech_wav(wav_bytes: bytes, dur_s: float, peak: float) -> None:
+    if active_brain != "gemma4":
+        return
     logger.info("Silero VAD captured %.2fs voice clip (peak=%.5f) -> Gemma 4 E4B", dur_s, peak)
     threading.Thread(
         target=brain.handle_audio_wav,
@@ -135,7 +220,11 @@ def on_mic_state(state: str) -> None:
         threading.Thread(target=reflex.on_hearing_start, daemon=True).start()
 
 
-mic = ChoChoMicListener(on_speech_wav=on_speech_wav, on_state=on_mic_state)
+mic = ChoChoMicListener(
+    on_speech_wav=on_speech_wav,
+    on_state=on_mic_state,
+    on_raw_audio=omni_brain.push_mic_audio,
+)
 
 
 def _make_offline_frame() -> bytes:
@@ -159,9 +248,13 @@ async def lifespan(_app: FastAPI):
         mic.load_vad()
         tracker.load()
         reflex.start()
+        if active_brain == "minicpm_omni":
+            switch_brain("minicpm_omni")
 
     threading.Thread(target=_warmup, daemon=True).start()
     yield
+    if omni_brain is not None:
+        omni_brain.stop()
     reflex.stop()
     mic.stop()
     duck.native.stop()
@@ -186,12 +279,15 @@ def api_status() -> dict[str, Any]:
     except Exception:
         mode = "offline"
 
-    llm_ok = False
+    gemma_ok = False
     try:
-        r = httpx.get("http://127.0.0.1:18080/health", timeout=0.8)
-        llm_ok = r.status_code == 200
+        r = httpx.get("http://127.0.0.1:18080/health", timeout=0.6)
+        gemma_ok = r.status_code == 200
     except Exception:
         pass
+
+    omni_ok = omni_brain.connected or omni_brain.check_health(timeout=0.6)
+    is_omni = active_brain == "minicpm_omni"
 
     return {
         "robot_ok": robot_ok,
@@ -208,8 +304,19 @@ def api_status() -> dict[str, Any]:
         "allow_walking": duck.allow_walking,
         "tof": duck.tof.summary(),
         "beak_grip": duck.beak_grip.to_dict(),
-        "llm_ok": llm_ok,
-        "llm_name": "Gemma 4 E4B (Audio+Vision)",
+        "active_brain": active_brain,
+        "gemma_ok": gemma_ok,
+        "omni_ok": omni_ok,
+        "omni_url": omni_brain.server_url,
+        "omni_voice_mode": omni_brain.voice_mode,
+        "omni_running": omni_brain.running,
+        "omni_connected": omni_brain.connected,
+        "omni_status": omni_brain.status,
+        "omni_kv": omni_brain.kv_cache_length,
+        "omni_units": omni_brain.units_processed,
+        "omni_error": omni_brain.last_error,
+        "llm_ok": omni_ok if is_omni else gemma_ok,
+        "llm_name": "MiniCPM-o 5.5 Full-Duplex" if is_omni else "Gemma 4 E4B (Audio+Vision)",
         "mic_running": mic.running,
         "mic_state": mic.vad_state,
         "mic_rms": round(mic.live_rms, 5),
@@ -217,11 +324,11 @@ def api_status() -> dict[str, Any]:
         "mic_sensitivity": mic.sensitivity,
         "wake_word_only": brain.wake_word_only,
         "last_heard": brain.last_heard,
-        "brain_status": brain.status,
-        "brain_busy": brain.busy,
+        "brain_status": omni_brain.status if is_omni else brain.status,
+        "brain_busy": omni_brain.busy if is_omni else brain.busy,
         "preset": brain.preset,
-        "last_reply": brain.last_reply,
-        "latency_ms": round(brain.last_latency_ms, 1),
+        "last_reply": omni_brain.last_reply if is_omni else brain.last_reply,
+        "latency_ms": round(omni_brain.last_latency_ms if is_omni else brain.last_latency_ms, 1),
         "output_target": speaker.output_target,
         "voice": speaker.voice,
         "voices": VOICE_OPTIONS,
@@ -297,20 +404,35 @@ def api_voice_stop() -> dict[str, Any]:
     return {"ok": True, "mic_running": False}
 
 
+class BrainSwitchReq(BaseModel):
+    backend: str
+    server_url: Optional[str] = None
+    voice_mode: Optional[str] = None
+
+
+@app.post("/api/brain/switch")
+def api_brain_switch(req: BrainSwitchReq) -> dict[str, Any]:
+    return switch_brain(req.backend, server_url=req.server_url, voice_mode=req.voice_mode)
+
+
 @app.post("/api/voice/upload")
 async def api_voice_upload(request: Request) -> dict[str, Any]:
-    """Receive 16 kHz WAV recorded in Browser/iPhone Mic -> feed straight into Gemma 4 E4B (zero SSH needed!)."""
+    """Receive 16 kHz WAV recorded in Browser/iPhone Mic -> route to active brain (MiniCPM-o 5.5 or Gemma 4 E4B)."""
     wav_bytes = await request.body()
     if len(wav_bytes) < 512:
         return {"ok": False, "error": "Audio clip too short"}
     dur_s = max(0.3, (len(wav_bytes) - 44) / 32000.0)
+    if active_brain == "minicpm_omni":
+        logger.info("Browser/Phone Mic uploaded %.2fs WAV (%d bytes) -> MiniCPM-o 5.5", dur_s, len(wav_bytes))
+        omni_brain.push_wav_bytes(wav_bytes)
+        return {"ok": True, "bytes": len(wav_bytes), "engine": "minicpm_omni"}
     logger.info("Browser/Phone Mic uploaded %.2fs WAV (%d bytes) -> Gemma 4 E4B", dur_s, len(wav_bytes))
     threading.Thread(
         target=brain.handle_audio_wav,
         args=(wav_bytes, dur_s, 0.5),
         daemon=True,
     ).start()
-    return {"ok": True, "bytes": len(wav_bytes)}
+    return {"ok": True, "bytes": len(wav_bytes), "engine": "gemma4"}
 
 
 class NativeConfigReq(BaseModel):
@@ -356,9 +478,13 @@ class CommandReq(BaseModel):
 def api_command(req: CommandReq) -> dict[str, Any]:
     if req.preset:
         brain.preset = req.preset
+        omni_brain.preset = req.preset
         reflex.phone_police_active = req.preset == "phone_police"
     if req.custom_prompt is not None:
         brain.custom_prompt = req.custom_prompt
+        omni_brain.custom_prompt = req.custom_prompt
+    if active_brain == "minicpm_omni":
+        return omni_brain.inject_event(req.text, source="studio_text")
     return brain.handle_user_input(req.text, source="studio_text")
 
 
@@ -381,7 +507,10 @@ class SettingsReq(BaseModel):
 
 @app.post("/api/settings")
 def api_settings(req: SettingsReq) -> dict[str, Any]:
+    omni_needs_reload = False
     if req.allow_walking is not None:
+        if duck.allow_walking != req.allow_walking:
+            omni_needs_reload = True
         duck.allow_walking = req.allow_walking
     if req.output_target is not None:
         speaker.output_target = req.output_target
@@ -406,10 +535,18 @@ def api_settings(req: SettingsReq) -> dict[str, Any]:
     if req.show_tof_dots is not None:
         tracker.show_tof_dots = req.show_tof_dots
     if req.preset is not None:
+        if brain.preset != req.preset:
+            omni_needs_reload = True
         brain.preset = req.preset
+        omni_brain.preset = req.preset
         reflex.phone_police_active = req.preset == "phone_police"
     if req.custom_prompt is not None:
+        if brain.custom_prompt != req.custom_prompt:
+            omni_needs_reload = True
         brain.custom_prompt = req.custom_prompt
+        omni_brain.custom_prompt = req.custom_prompt
+    if omni_needs_reload and active_brain == "minicpm_omni" and omni_brain.running:
+        omni_brain.reconnect()
     return {"ok": True}
 
 
@@ -420,6 +557,8 @@ def api_clear_memory() -> dict[str, Any]:
     memory.clear()
     mood.annoyance = 0.0
     mood.boredom = 10.0
+    if active_brain == "minicpm_omni" and omni_brain.running:
+        omni_brain.reconnect()
     broadcast_event({"type": "info", "message": "Memory, rules, sightings & grudge reset!"})
     return {"ok": True}
 
@@ -457,6 +596,7 @@ def api_duck_action(req: ActionReq) -> dict[str, Any]:
             res = duck.ensure_standing() if bool(req.value) else duck.enable(False)
         elif req.kind == "stop":
             brain.abort_current()
+            omni_brain.abort_current()
             res = duck.stop()
         elif req.kind == "move":
             val = req.value or {}
@@ -626,6 +766,21 @@ STUDIO_HTML = """<!doctype html>
         <span>ChoCho Head Mic</span>
         <div class="meter"><div id="mic-bar" class="meter-fill" style="background:linear-gradient(90deg,var(--green),var(--accent),var(--red))"></div></div>
         <span id="mic-label" style="text-align:right;">stopped</span>
+      </div>
+
+      <div class="row" style="padding:10px;background:#0f131e;border:1px solid var(--border);border-radius:10px;">
+        <b style="font-size:12px;color:var(--accent);">🧠 Brain Engine:</b>
+        <select id="brain-select" style="width:auto;" onchange="applyBrainSwitch()">
+          <option value="gemma4">🧠 Gemma 4 E4B (Local Turn-Based)</option>
+          <option value="minicpm_omni">⚡ MiniCPM-o 5.5 (Full-Duplex 1Hz Pet)</option>
+        </select>
+        <select id="omni-voice-select" style="width:auto;" onchange="applyBrainSwitch()">
+          <option value="native">🗣️ Native MiniCPM Voice (24kHz)</option>
+          <option value="kokoro">🦆 ChoCho Kokoro Voice</option>
+        </select>
+        <input id="omni-url" type="text" placeholder="ws://host:19095/backend" style="flex:1;min-width:210px;" />
+        <button class="primary" onclick="applyBrainSwitch()">⚡ Apply</button>
+        <span id="omni-meta" style="font-size:11.5px;color:var(--cyan);"></span>
       </div>
 
       <div class="row">
@@ -804,9 +959,22 @@ async function refreshStatus() {
     }
 
     document.getElementById('dot-llm').className = 'dot ' + (s.llm_ok ? 'ok' : '');
-    document.getElementById('txt-llm').textContent = s.llm_ok
-      ? `Gemma 4 E4B: ready${s.latency_ms ? ' (' + s.latency_ms + 'ms)' : ''}`
-      : 'Gemma 4 E4B: offline';
+    const brainTag = s.active_brain === 'minicpm_omni'
+      ? (s.omni_connected ? `MiniCPM-o 5.5: LIVE (${s.latency_ms || 0}ms/unit)` : `MiniCPM-o 5.5: ${s.omni_status}`)
+      : (s.gemma_ok ? `Gemma 4 E4B: ready${s.latency_ms ? ' (' + s.latency_ms + 'ms)' : ''}` : 'Gemma 4 E4B: offline');
+    document.getElementById('txt-llm').textContent = brainTag;
+    const bSel = document.getElementById('brain-select');
+    if (bSel && document.activeElement !== bSel) bSel.value = s.active_brain || 'gemma4';
+    const ovSel = document.getElementById('omni-voice-select');
+    if (ovSel && document.activeElement !== ovSel) ovSel.value = s.omni_voice_mode || 'native';
+    const oUrl = document.getElementById('omni-url');
+    if (oUrl && !oUrl.value && s.omni_url && document.activeElement !== oUrl) oUrl.value = s.omni_url;
+    const oMeta = document.getElementById('omni-meta');
+    if (oMeta) {
+      oMeta.textContent = s.active_brain === 'minicpm_omni'
+        ? (s.omni_connected ? `🟢 LIVE · kv=${s.omni_kv || 0} · units=${s.omni_units || 0}` : `⏳ ${s.omni_status}${s.omni_error ? ': ' + s.omni_error : ''}`)
+        : (s.omni_ok ? 'Tank 19095 ready' : 'Tank 19095 offline');
+    }
 
     document.getElementById('dot-mic').className = 'dot ' + (s.mic_running ? (s.mic_state === 'hearing' ? 'live' : 'ok') : '');
     document.getElementById('txt-mic').textContent = s.mic_running ? `Silero VAD: ${s.mic_state}` : 'Silero VAD: Off';
@@ -892,6 +1060,21 @@ function selectPreset(key) {
   for (const b of document.querySelectorAll('.preset-btn')) b.classList.toggle('active', b.dataset.key === key);
   updateSettings();
   addLog(`Switched personality → <b>${key}</b>`);
+}
+
+async function applyBrainSwitch() {
+  const backend = document.getElementById('brain-select').value;
+  const server_url = document.getElementById('omni-url').value.trim();
+  const voice_mode = document.getElementById('omni-voice-select').value;
+  const res = await api('/api/brain/switch', { backend, server_url, voice_mode });
+  if (res.ok) {
+    addLog(`🔄 Brain → <b>${res.active_brain}</b> (${res.omni_voice_mode})`);
+    if (res.active_brain === 'minicpm_omni') {
+      document.getElementById('caption').textContent = '⚡ MiniCPM-o 5.5 Full-Duplex LIVE — watching & listening continuously!';
+    }
+  } else {
+    addLog(`❌ <span style="color:#f97066">${res.error}</span>`);
+  }
 }
 
 async function startVoice() {

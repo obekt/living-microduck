@@ -59,27 +59,33 @@ else
     echo "Tip: copy .env.example -> .env and set DUCK_HOST (+ optional DUCK_SETUP_CODE), or configure it in Studio UI!"
 fi
 
-# 2. Start Gemma 4 E4B (Native Audio + Vision) llama-server
-if ! curl -sf http://127.0.0.1:18080/health >/dev/null 2>&1; then
-    if [ ! -f "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" ]; then
-        echo "ERROR: Gemma 4 E4B model not found in $GEMMA_DIR. Run: ./scripts/download_models.py"
-        exit 1
-    fi
-    echo "Starting Gemma 4 E4B ($LLAMA_SERVER) on port 18080..."
-    "$LLAMA_SERVER" \
-        -m "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" \
-        --mmproj "$GEMMA_DIR/mmproj-gemma-4-E4B-it-Q8_0.gguf" \
-        --host 127.0.0.1 --port 18080 -c 16384 -np 2 --kv-unified -ngl 99 \
-        --jinja --reasoning-budget 0 --flash-attn on \
-        >"$ROOT/gemma_server.log" 2>&1 &
-    for _ in $(seq 1 40); do
-        if curl -sf http://127.0.0.1:18080/health >/dev/null 2>&1; then
-            break
+# 2. Start Gemma 4 E4B (Native Audio + Vision) llama-server (skipped if CHOCHO_BRAIN=minicpm_omni)
+CHOCHO_BRAIN="${CHOCHO_BRAIN:-gemma4}"
+MINICPM_OMNI_URL="${MINICPM_OMNI_URL:-ws://127.0.0.1:19095/backend}"
+if [ "$CHOCHO_BRAIN" = "minicpm_omni" ]; then
+    echo "Brain set to MiniCPM-o 5.5 Full-Duplex ($MINICPM_OMNI_URL) — skipping local Gemma 4 startup."
+else
+    if ! curl -sf http://127.0.0.1:18080/health >/dev/null 2>&1; then
+        if [ ! -f "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" ]; then
+            echo "ERROR: Gemma 4 E4B model not found in $GEMMA_DIR. Run: ./scripts/download_models.py"
+            exit 1
         fi
-        sleep 0.5
-    done
+        echo "Starting Gemma 4 E4B ($LLAMA_SERVER) on port 18080..."
+        "$LLAMA_SERVER" \
+            -m "$GEMMA_DIR/gemma-4-E4B-it-Q4_0.gguf" \
+            --mmproj "$GEMMA_DIR/mmproj-gemma-4-E4B-it-Q8_0.gguf" \
+            --host 127.0.0.1 --port 18080 -c 16384 -np 2 --kv-unified -ngl 99 \
+            --jinja --reasoning-budget 0 --flash-attn on \
+            >"$ROOT/gemma_server.log" 2>&1 &
+        for _ in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:18080/health >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.5
+        done
+    fi
+    echo "OK: Gemma 4 E4B Vision+Audio active on http://127.0.0.1:18080"
 fi
-echo "OK: Gemma 4 E4B Vision+Audio active on http://127.0.0.1:18080"
 
 # 3. Launch Living Robot v2 Studio UI
 echo "Starting ChoCho Living Robot v2 Studio at http://127.0.0.1:8765"

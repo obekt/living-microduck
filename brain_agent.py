@@ -292,6 +292,7 @@ class AutonomousBrain:
         self._active_window_until = 0.0
         self.busy = False
         self.hunting = False
+        self.suppress_action_tts = False
         self._hunt_started_ts = 0.0
         self.status = "idle"
         self.last_heard = ""
@@ -852,7 +853,8 @@ class AutonomousBrain:
                     res = self.reflex.fast_hunt_and_act(target, action, self._abort_evt)
                     if not res.get("found") and not res.get("aborted") and res.get("ok") is False:
                         self.duck.do("sad", wait_s=0.8)
-                        self.speaker.speak(f"I spun all around and could not spot the {target}!")
+                        if not self.suppress_action_tts:
+                            self.speaker.speak(f"I spun all around and could not spot the {target}!")
                     return res, []
                 finally:
                     self.hunting = False
@@ -868,7 +870,7 @@ class AutonomousBrain:
 
             if fn == "stand_up":
                 res = self.duck.ensure_standing()
-                if res.get("fallen"):
+                if res.get("fallen") and not self.suppress_action_tts:
                     self.speaker.speak("Oops, I am stuck on my side! Please set me back on my feet!")
                 return res, []
 
@@ -913,7 +915,8 @@ class AutonomousBrain:
                     res = self.duck.walk_distance(direction=direction, meters=meters, fast=fast, obstacle_stop_cm=24)
                     if res.get("stopped_obstacle") and not self._abort_evt.is_set():
                         self.duck.sound("inquire")
-                        self.speaker.speak("Whoa, obstacle in my way!")
+                        if not self.suppress_action_tts:
+                            self.speaker.speak("Whoa, obstacle in my way!")
                     return res, []
                 finally:
                     self.hunting = False
@@ -966,6 +969,88 @@ class AutonomousBrain:
             if fn == "quack":
                 snd = str(args.get("sound") or "chirp")
                 return {"ok": True, "sound": snd, "robot": self.duck.sound(snd)}, []
+
+            if fn == "move_head":
+                import math
+
+                pitch_deg = max(-25.0, min(28.0, float(args.get("pitch_deg", 0.0))))
+                yaw_deg = max(-45.0, min(45.0, float(args.get("yaw_deg", 0.0))))
+                roll_deg = max(-25.0, min(25.0, float(args.get("roll_deg", 0.0))))
+                neck_deg = max(-18.0, min(24.0, float(args.get("neck_deg", 0.0))))
+                hold_s = max(0.3, min(8.0, float(args.get("hold_s", 3.5))))
+                self.duck.head_hold_until = time.monotonic() + hold_s
+                vals = (
+                    math.radians(neck_deg),
+                    math.radians(pitch_deg),
+                    math.radians(yaw_deg),
+                    math.radians(roll_deg),
+                )
+                for _ in range(6):
+                    if self._abort_evt.is_set():
+                        break
+                    self.duck.head(*vals, alpha=0.40)
+                    time.sleep(0.04)
+                return {
+                    "ok": True,
+                    "head_deg": {
+                        "pitch": round(pitch_deg, 1),
+                        "yaw": round(yaw_deg, 1),
+                        "roll": round(roll_deg, 1),
+                        "neck": round(neck_deg, 1),
+                    },
+                    "hold_s": round(hold_s, 1),
+                }, []
+
+            if fn == "body_pose":
+                import math
+
+                if not self.duck.allow_walking:
+                    return {"ok": False, "reason": "Floor Mode is OFF"}, []
+                z_cm = max(-2.5, min(1.0, float(args.get("z_cm", 0.0))))
+                pitch_deg = max(-15.0, min(15.0, float(args.get("pitch_deg", 0.0))))
+                roll_deg = max(-15.0, min(15.0, float(args.get("roll_deg", 0.0))))
+                hold_s = max(0.4, min(4.5, float(args.get("hold_s", 1.8))))
+                z_m = z_cm / 100.0
+                p_rad = math.radians(pitch_deg)
+                r_rad = math.radians(roll_deg)
+                t_end = time.monotonic() + hold_s
+                try:
+                    while time.monotonic() < t_end and not self._abort_evt.is_set():
+                        self.duck.pose(z=z_m, roll=r_rad, pitch=p_rad, active=True)
+                        time.sleep(0.08)
+                finally:
+                    # Always snap pose back to nominal so walking is never left locked!
+                    self.duck.pose(z=0.0, roll=0.0, pitch=0.0, active=False)
+                return {
+                    "ok": True,
+                    "z_cm": round(z_cm, 2),
+                    "pitch_deg": round(pitch_deg, 1),
+                    "roll_deg": round(roll_deg, 1),
+                    "hold_s": round(hold_s, 1),
+                }, []
+
+            if fn == "move_beak":
+                open_pct = max(0.0, min(100.0, float(args.get("open_pct", 80.0))))
+                chomps = max(1, min(6, int(args.get("chomps", 1))))
+                hold_s = max(0.15, min(2.5, float(args.get("hold_s", 0.35))))
+                val = open_pct / 100.0
+                try:
+                    for i in range(chomps):
+                        if self._abort_evt.is_set():
+                            break
+                        self.duck.mouth(val)
+                        time.sleep(hold_s if chomps == 1 else 0.14)
+                        if chomps > 1 and i < chomps - 1:
+                            self.duck.mouth(0.0)
+                            time.sleep(0.12)
+                finally:
+                    self.duck.mouth(0.0)
+                return {"ok": True, "open_pct": round(open_pct, 0), "chomps": chomps}, []
+
+            if fn == "stop_now":
+                self.abort_current()
+                self.duck.stop()
+                return {"ok": True, "stopped": True}, []
 
             if fn == "special_mode":
                 mode = str(args.get("mode") or "")
